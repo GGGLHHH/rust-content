@@ -110,7 +110,7 @@ pub trait ContentRepo: Send + Sync {
 
     /// 列本作用域里某 owner 的存活内容(按 id desc)。返回 `Vec`:同 [`ContentRepo::get_many`]。
     async fn list(&self, scope: ContentScope, owner_id: Uuid)
-        -> Result<Vec<Content>, ContentError>;
+    -> Result<Vec<Content>, ContentError>;
 
     /// upsert content_metadata(PK=content_id,ON CONFLICT DO UPDATE)。时间戳按传入值落库:
     /// `updated_at` 取 `metadata.updated_at`;新插入的行 `created_at` 取 `metadata.created_at`,

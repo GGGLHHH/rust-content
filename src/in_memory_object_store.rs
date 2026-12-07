@@ -114,11 +114,13 @@ mod tests {
     async fn presign_urls_are_none() {
         let store = InMemoryObjectStore::new();
         assert!(store.upload_url("k", None).await.unwrap().is_none());
-        assert!(store
-            .download_url("k", Some("f.txt"))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .download_url("k", Some("f.txt"))
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(store.preview_url("k").await.unwrap().is_none());
     }
 

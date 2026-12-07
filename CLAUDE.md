@@ -24,9 +24,12 @@
 5. **事务**:一个原子单元 = 一个 trait 方法(方法内开事务);事务对象不进 trait 签名;内存实现先校验、后改状态。
 6. **迁移在 `migrations/`**:消费方拷进自己的 `migrations/content` 跑(落哪个 schema 由 role 的 search_path 决定)。
    SQL 不写 schema 前缀。改了迁移,baserust 那边要同步拷贝。
-7. **发版**:先升 `Cargo.toml` 的 `version`,在 README「版本变更」写这一版的变化(破坏性变更列「旧 → 新」),
+7. **发版**:先升 `Cargo.toml` 的 `version`,在 README「版本变更」写这一版的变化(标题 `### X.Y.Z…`;破坏性变更列「旧 → 新」),
    再打新 tag(`vX.Y.Z`,和 `version` 一致);然后 baserust 改 `Cargo.toml` 的 tag(原先按 `rev` 钉的改回 `tag`)、更新 `Cargo.lock`,
    再在 baserust-stack 提交两边的新子模块指针(stack 的 CI 会核对子模块 = `Cargo.lock` 锁的提交)。
+   tag 推上去后 `.github/workflows/release.yml` 会校验 tag = `version`(不一致即失败)、跑 `cargo test --workspace --locked`,
+   再截 README「版本变更」里这一版的段落建 GitHub release(README 没写这一版也会失败)。合到 master 而 `version` 还没有
+   对应 tag 时,CI 的「Release tag reminder」只给警告、不失败(先合并、后打 tag 是正常顺序)。
 8. **注释、文档用中文**;代码标识符英文。
 9. **提交需许可**:未经明确同意不要 commit / push / 打 tag。
 
@@ -46,10 +49,18 @@
   `exhaustive_enums` / `exhaustive_structs`;产品代码另有 `#![warn(clippy::unwrap_used)]`(`lib.rs`),测试里的
   `unwrap` / `expect` 放行(`clippy.toml`,指南「Reporting errors」:Tests may use panics for assertions)。
 - `RUSTDOCFLAGS=-D warnings cargo doc --no-deps` 无警告(文档里的链接要能解析)。
+- MSRV:`Cargo.toml` 的 `rust-version`(现为 1.94,由 sqlx 0.9 声明的 `rust-version` 决定)由 CI 的 MSRV job 守:
+  `cargo +<rust-version> check --lib --all-features --locked`。它和 `rust-toolchain.toml`(开发 / CI 用的版本)是两回事;
+  升依赖抬高了下限,就同步改 `rust-version`。
+- 供应链:`just deny`(= `cargo deny check`,配置在 `deny.toml`:有漏洞公告即失败、许可证白名单、只放行 crates.io)。
+  不在第 2 条「每个改动都过」的那组里 —— 依赖变了(动了 `Cargo.toml` / `Cargo.lock`)才需要在本机跑;CI 的 cargo-deny job
+  每次都跑,`.github/dependabot.yml` 每周提依赖升级。
 
 **人守的**(clippy 管不到,评审时看):
 
 - 文件 / 叶子模块按主类型命名;非叶子模块(`lib.rs`、`repo/mod.rs`)只放子模块声明和 re-export。
+  测试比产品代码还长的文件,把 `#[cfg(test)] mod tests` 挪到同目录的 `<模块名>_tests.rs`,用 `#[path = "…"]` 引入
+  (原文件仍是叶子模块),如 `content_service.rs` + `content_service_tests.rs`。
 - 一个 `use` 只从一个模块导入,不用 glob;类型 / trait 导入后裸用,顶层函数带模块名调用(`pg_support::internal`)。
 - 别过度依赖类型推断:类型标在**变量声明**上,不写 turbofish ——
   `let row: Option<ContentRecord> = sqlx::query_as_with(..)`、`let status: ContentStatus = s.parse()?`;
@@ -78,4 +89,4 @@
 
 ## 命令
 
-`just check` · `just test` · `just test-pg` · `just lint` · `just fmt` · `just fix` · `just watch`
+`just check` · `just test` · `just test-pg` · `just lint` · `just fmt` · `just fix` · `just deny` · `just watch`

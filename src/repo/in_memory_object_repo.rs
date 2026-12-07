@@ -136,7 +136,7 @@ impl ObjectRepo for InMemoryObjectRepo {
             .map(|row| row.object.clone())
             .collect();
         // id asc = 建序
-        listed.sort_by(|a, b| a.id.cmp(&b.id));
+        listed.sort_by_key(|object| object.id);
         Ok(listed)
     }
 

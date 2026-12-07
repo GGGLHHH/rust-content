@@ -85,6 +85,27 @@ let bytes = service.download_content(scope, out.content.id).await?;    // -> Byt
 
 ## 版本变更
 
+### 0.5.1(工程化:edition 2024、依赖 feature 收窄、作用域事务少一次往返;公开 API 与行为不变)
+
+公开 API(类型、方法签名、导出路径)和行为都没变,从 0.5.0 升上来不用改代码、不用跑新迁移。下游可能感知到的只有三处:
+
+- **`rust-version` 1.88 → 1.94**。原先声明的 1.88 实际编不过 —— sqlx 0.9 / sea-query-sqlx 0.9 自己声明的 `rust-version` 就是 1.94,
+  更低的工具链 cargo 直接拒绝解析。现在写的是真实下限,由 CI 的 MSRV job 守着。
+- **edition 2021 → 2024**;开发 / CI 用的工具链(`rust-toolchain.toml`)1.94 → 1.100。
+- **不再替下游打开依赖的额外 feature**:sea-query 关掉默认 feature(只留 `derive`、`backend-postgres`),sea-query-sqlx 不再重复声明
+  运行时 / TLS。下游如果靠 feature 合并间接用到了 sea-query 的 mysql / sqlite 后端,要在自己的 `Cargo.toml` 里显式打开。
+
+性能:
+
+- PG 仓储的作用域事务(`scoped_tx`)把 `begin` 和设上下文的 `set_config` 合成一条语句发出,每个仓储方法少一次数据库往返。
+  语义不变:仍是事务级变量,commit / rollback 后自动失效;作用域隔离的契约测试原样通过。
+
+内部结构(不影响下游):
+
+- `content_service.rs` 的单元测试挪到 `content_service_tests.rs`;三个纯数据结果类型拆到 `outcome.rs`,对象 key 的作用域规则拆到 `object_key.rs`。
+- 工程:`deny.toml` + CI 的 cargo-deny job(依赖的漏洞公告 / 许可证 / 来源)、`.github/dependabot.yml`、MSRV job、
+  `.github/workflows/release.yml`(推 tag 即校验版本、跑测试、建 release)。`Cargo.lock` 里有公告的传递依赖已升到修复版本。
+
 ### 0.5.0(按 Google Rust 风格指南修正 API + 时间戳改由注入的时钟决定;相对 0.4.x **破坏性**)
 
 > **0.4.0 从未打 tag**:仓库里的 tag 只有 `v0.1.0` / `v0.2.0` / `v0.3.0` / `v0.3.1`。`Cargo.toml` 写着 0.4.0 的那段代码
@@ -165,6 +186,7 @@ just test-pg    # + 内存↔Postgres 仓储对拍(要有在跑的 pg,content ro
                 # 测试库 / 测试容器上授,别授给开发库(默认 5821)的 content 账号;用 PG_PORT 指向测试容器
 just lint       # rustfmt 检查(稳定版 + nightly 的 Google 风格三项)+ clippy -D warnings(和 CI 一样)
 just fmt        # 稳定版 rustfmt + nightly rustfmt 的 Google 风格三项
+just deny       # 依赖变了才跑:cargo-deny 查漏洞公告 / 许可证 / 来源(配置在 deny.toml;要联网,CI 每次都跑)
 ```
 
 `just fmt` / `just lint` 需要 **nightly rustfmt**(Google Rust 风格指南要求的 `imports_granularity=Module`、

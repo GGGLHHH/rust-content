@@ -3,9 +3,11 @@
 # 迁移表见 migrations/。镜像 rust-idm 的骨架:trait 端口 + 内存/PG 实现 + builder 服务 + 自有领域错误。
 [package]
 name = "content"
-version = "0.5.0"
-edition = "2021"
-rust-version = "1.88"
+version = "0.5.1"
+edition = "2024"
+# MSRV:由依赖决定 —— sqlx 0.9 / sea-query-sqlx 0.9 声明的 rust-version 就是 1.94,再低 cargo 直接拒绝解析。
+# CI 的 msrv job 读这一行,用 `cargo +<它> check --lib --all-features --locked` 守(注释别写在这一行行尾)。
+rust-version = "1.94"
 description = "Self-contained content / media domain & service library: ContentService + pluggable repos + an ObjectStore blob port + its own ContentError. HTTP-agnostic — the consuming app owns routes, DTOs, validation and the S3/minio backend."
 license = "MIT"
 repository = "https://github.com/GGGLHHH/rust-content"
@@ -29,9 +31,13 @@ bytes = "1"
 # json = JSONB 列解码成 serde_json::Value。sqlx::migrate!、#[sqlx::test] 只有测试用(见 [dev-dependencies]);
 # 迁移由消费方自己跑。
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "derive", "time", "json"] }
-sea-query = "1.0"
+# 关掉默认 feature(derive / audit / itoa / backend-mysql / backend-postgres / backend-sqlite),只开库代码用到的:
+# derive = repo/tables.rs 的 `#[derive(Iden)]`;backend-postgres = PG 仓储的 `PostgresQueryBuilder`。
+sea-query = { version = "1.0", default-features = false, features = ["derive", "backend-postgres"] }
 # with-json:JSONB 列;postgres-array:TEXT[](tags)列。二者经 sea-query-sqlx 透传给 sea-query + sqlx。
-sea-query-sqlx = { version = "0.9", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "tls-rustls", "with-uuid", "with-time", "with-json", "postgres-array"] }
+# 运行时 / TLS 不在这里再开一遍:sea-query-sqlx 的 runtime-tokio / tls-rustls 只是原样转发给 sqlx,
+# 上面的 sqlx 已经直接开了(只留一处,以后换运行时 / TLS 后端不会漏改)。
+sea-query-sqlx = { version = "0.9", default-features = false, features = ["sqlx-postgres", "with-uuid", "with-time", "with-json", "postgres-array"] }
 async-trait = "0.1"
 
 # v7:仓储生成的主键、服务生成的对象 key 叶子段。

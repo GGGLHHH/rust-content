@@ -1,6 +1,6 @@
 //! PG 仓储共用的件:带作用域的事务、作用域 SQL 条件、库错误映射。
 //!
-//! **作用域(多租户)**:每个仓储方法都是一个事务 —— [`scoped_tx`] 开事务、**第一条语句**用事务级
+//! **作用域(多租户)**:每个仓储方法都是一个事务 —— [`scoped_tx`] 开事务、**随 `begin` 一起**用事务级
 //! `set_config(..., true)` 设上下文(租户:`app.tenant_id`;个人:`app.personal_scope = 'on'`;另一个变量同时清成 `''`),
 //! 然后业务 SQL **同时**带作用域条件(`tenant_id = $1` / `tenant_id IS NULL`,走索引、也是内存实现的同一语义),
 //! 最后 commit。表上的 RLS(迁移 0003,ENABLE + FORCE)是第二道防线:忘了带条件也串不了租户。
@@ -12,7 +12,7 @@
 //! 会把它换成 DB 的 `now()`。仓储之外的 SQL 不设这个开关,照旧由触发器维护。
 
 use sea_query::{Expr, ExprTrait, IntoColumnRef};
-use sqlx::{Error, PgPool, Postgres, Transaction};
+use sqlx::{AssertSqlSafe, Error, PgPool, Postgres, Transaction};
 
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
@@ -24,16 +24,16 @@ pub(super) fn internal(error: Error) -> ContentError {
 
 /// 唯一冲突(撞存活唯一索引)→ `Conflict`(带 `message`);其它库错误 → `Internal`(原始进日志)。
 pub(super) fn map_unique(error: Error, message: &str) -> ContentError {
-    if let Error::Database(database_error) = &error {
-        if database_error.is_unique_violation() {
-            return ContentError::Conflict(message.to_owned());
-        }
+    if let Error::Database(database_error) = &error
+        && database_error.is_unique_violation()
+    {
+        return ContentError::Conflict(message.to_owned());
     }
     internal(error)
 }
 
-/// 开一个带作用域的事务:校验作用域(nil 租户 → `InvalidInput`)→ `begin` →
-/// 第一条语句 `select set_config(..., true)`(事务级,commit / rollback 后自动失效)。
+/// 开一个带作用域的事务:校验作用域(nil 租户 → `InvalidInput`)→ `begin` 和
+/// `select set_config(..., true)`(事务级,commit / rollback 后自动失效)作为同一条 simple query 发出,一次往返。
 /// 同一条语句另设 `app.explicit_updated_at = 'on'`:本事务里的写按传入的 `updated_at` 落库(见模块文档)。
 ///
 /// **两个变量一起设**:本作用域的那个设上,另一个显式清成 `''`。RLS 策略是「租户分支 OR 个人分支」,
@@ -51,20 +51,20 @@ pub async fn scoped_tx(
     scope: ContentScope,
 ) -> Result<Transaction<'static, Postgres>, ContentError> {
     scope.validate()?;
-    let mut tx = pool.begin().await.map_err(internal)?;
-    let query = match scope {
-        ContentScope::Tenant(id) => sqlx::query(
-            "select set_config('app.tenant_id', $1, true), set_config('app.personal_scope', '', true), \
-             set_config('app.explicit_updated_at', 'on', true)",
-        )
-        .bind(id.to_string()),
-        ContentScope::Personal => sqlx::query(
-            "select set_config('app.personal_scope', 'on', true), set_config('app.tenant_id', '', true), \
-             set_config('app.explicit_updated_at', 'on', true)",
+    // `begin` 和设上下文拼成一条 simple query:一次往返就同时开了事务、设好了变量(分两条发是两次往返,
+    // 每个仓储方法都要付一次)。租户 id 是 `Uuid`,格式化出来只有十六进制数字和连字符,直接内联进 SQL 是安全的。
+    let begin = match scope {
+        ContentScope::Tenant(id) => format!(
+            "begin; select set_config('app.tenant_id', '{id}', true), set_config('app.personal_scope', '', true), \
+             set_config('app.explicit_updated_at', 'on', true)"
         ),
+        ContentScope::Personal => "begin; select set_config('app.personal_scope', 'on', true), \
+             set_config('app.tenant_id', '', true), set_config('app.explicit_updated_at', 'on', true)"
+            .to_owned(),
     };
-    query.execute(&mut *tx).await.map_err(internal)?;
-    Ok(tx)
+    pool.begin_with(AssertSqlSafe(begin))
+        .await
+        .map_err(internal)
 }
 
 /// SQL 里的作用域条件(和 RLS 同义,显式写出来走 `(tenant_id, …)` 索引)。

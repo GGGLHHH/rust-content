@@ -3,6 +3,7 @@
 //! 内存没有 RLS:每一行都记着自己的 `tenant_id`(个人内容 = `None`),每个方法按 `scope` 过滤 —— 参数是唯一防线。
 //! 时间戳一律用调用方传入的值(同 PG),不读系统时钟。
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -189,7 +190,7 @@ impl ContentRepo for InMemoryContentRepo {
             .map(|row| row.content.clone())
             .collect();
         // id desc(v7 单列全序 = 建序倒序)
-        listed.sort_by(|a, b| b.id.cmp(&a.id));
+        listed.sort_by_key(|content| Reverse(content.id));
         Ok(listed)
     }
 

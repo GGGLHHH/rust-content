@@ -27,17 +27,17 @@ mod content_service;
 mod content_status;
 mod in_memory_object_store;
 mod input;
+mod object_key;
 mod object_status;
 mod object_store;
+mod outcome;
 mod repo;
 mod types;
 
 pub use clock::{Clock, SystemClock};
 pub use content_error::ContentError;
 pub use content_scope::{ContentScope, DEFAULT_TENANT_ID};
-pub use content_service::{
-    ContentService, ContentServiceBuilder, PrepareOutcome, Preview, UploadOutcome,
-};
+pub use content_service::{ContentService, ContentServiceBuilder};
 pub use content_status::ContentStatus;
 pub use in_memory_object_store::InMemoryObjectStore;
 pub use input::{
@@ -46,6 +46,7 @@ pub use input::{
 };
 pub use object_status::ObjectStatus;
 pub use object_store::{ObjectStore, StoredObjectMetadata, UploadRequest};
+pub use outcome::{PrepareOutcome, Preview, UploadOutcome};
 pub use repo::{
     ContentRepo, InMemoryContentRepo, InMemoryObjectRepo, NewContent, NewObject, ObjectLocation,
     ObjectRepo, PgContentRepo, PgObjectRepo,

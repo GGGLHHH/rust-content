@@ -15,11 +15,11 @@ use std::sync::Arc;
 use bytes::Bytes;
 use content::{
     Content, ContentError, ContentMetadata, ContentRepo, ContentScope, ContentService,
-    ContentStatus, InMemoryObjectStore, NewContent, NewObject, ObjectLocation, ObjectMetadata,
-    ObjectRepo, ObjectStatus, PrepareUploadInput, UploadContentInput, DEFAULT_TENANT_ID,
+    ContentStatus, DEFAULT_TENANT_ID, InMemoryObjectStore, NewContent, NewObject, ObjectLocation,
+    ObjectMetadata, ObjectRepo, ObjectStatus, PrepareUploadInput, UploadContentInput,
 };
-use time::macros::datetime;
 use time::OffsetDateTime;
+use time::macros::datetime;
 use uuid::Uuid;
 
 /// 随机租户作用域(非 nil,构造必过)。
@@ -493,11 +493,13 @@ async fn assert_invisible(
     assert!(contents.get_many(other, &[cid]).await.unwrap().is_empty());
     assert!(contents.list(other, owner).await.unwrap().is_empty());
     assert!(is_not_found(contents.get_metadata(other, cid).await));
-    assert!(contents
-        .get_metadata_many(other, &[cid])
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        contents
+            .get_metadata_many(other, &[cid])
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(is_not_found(
         contents
             .set_metadata(other, content_metadata(cid, 99))
@@ -517,11 +519,13 @@ async fn assert_invisible(
     ));
 
     assert!(is_not_found(objects.get(other, oid).await));
-    assert!(objects
-        .list_by_content(other, cid)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        objects
+            .list_by_content(other, cid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(is_not_found(
         objects.get_by_location(other, &location(key)).await
     ));
@@ -1183,11 +1187,13 @@ mod pg {
                 .await
         ));
         assert!(objects.list_by_content(b, c.id).await.unwrap().is_empty());
-        assert!(objects
-            .list_by_content(ContentScope::Personal, c.id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            objects
+                .list_by_content(ContentScope::Personal, c.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // 不存在的父行 → NotFound(不是 FK 违例的 Internal)
         assert!(is_not_found(
             objects
