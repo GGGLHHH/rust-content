@@ -31,8 +31,8 @@ mod object_repo;
 mod pg_content_repo;
 mod pg_object_repo;
 mod pg_support;
+mod pg_tables;
 mod scoped_metadata;
-mod tables;
 
 pub use content_repo::{ContentRepo, NewContent};
 pub use in_memory_content_repo::InMemoryContentRepo;

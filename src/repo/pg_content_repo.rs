@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
+use serde_json::Value;
 use sqlx::postgres::{PgQueryResult, PgRow};
 use sqlx::{AssertSqlSafe, PgPool};
 use time::OffsetDateTime;
@@ -17,7 +18,7 @@ use uuid::Uuid;
 
 use super::content_repo::{ContentRepo, NewContent};
 use super::pg_support;
-use super::tables::{ContentMetadataTable, ContentTable};
+use super::pg_tables::{ContentMetadataTable, ContentTable};
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
 use crate::content_status::ContentStatus;
@@ -54,6 +55,38 @@ impl ContentRecord {
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
+    }
+}
+
+/// content_metadata 表查询行(字段与 `content_metadata_columns` 一一对应;tenant_id 不查)。
+#[derive(sqlx::FromRow)]
+struct ContentMetadataRecord {
+    content_id: Uuid,
+    tags: Vec<String>,
+    file_size: Option<i64>,
+    file_name: Option<String>,
+    mime_type: Option<String>,
+    checksum: Option<String>,
+    checksum_algorithm: Option<String>,
+    metadata: Value,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl ContentMetadataRecord {
+    fn into_entity(self) -> ContentMetadata {
+        ContentMetadata {
+            content_id: self.content_id,
+            tags: self.tags,
+            file_size: self.file_size,
+            file_name: self.file_name,
+            mime_type: self.mime_type,
+            checksum: self.checksum,
+            checksum_algorithm: self.checksum_algorithm,
+            metadata: self.metadata,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
     }
 }
 
@@ -406,12 +439,12 @@ impl ContentRepo for PgContentRepo {
                 scope,
             ))
             .build_sqlx(PostgresQueryBuilder);
-        let row: Option<ContentMetadata> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: Option<ContentMetadataRecord> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
         tx.commit().await.map_err(pg_support::internal)?;
-        row.ok_or(ContentError::NotFound)
+        Ok(row.ok_or(ContentError::NotFound)?.into_entity())
     }
 
     #[tracing::instrument(name = "pg.content.get_metadata_many", skip_all)]
@@ -434,13 +467,14 @@ impl ContentRepo for PgContentRepo {
                 scope,
             ))
             .build_sqlx(PostgresQueryBuilder);
-        let rows: Vec<ContentMetadata> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let rows: Vec<ContentMetadataRecord> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_all(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
         tx.commit().await.map_err(pg_support::internal)?;
         Ok(rows
             .into_iter()
+            .map(ContentMetadataRecord::into_entity)
             .map(|metadata| (metadata.content_id, metadata))
             .collect())
     }

@@ -3,7 +3,7 @@
 # 迁移表见 migrations/。镜像 rust-idm 的骨架:trait 端口 + 内存/PG 实现 + builder 服务 + 自有领域错误。
 [package]
 name = "content"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 # MSRV:由依赖决定 —— sqlx 0.9 / sea-query-sqlx 0.9 声明的 rust-version 就是 1.94,再低 cargo 直接拒绝解析。
 # CI 的 msrv job 读这一行,用 `cargo +<它> check --lib --all-features --locked` 守(注释别写在这一行行尾)。
@@ -32,7 +32,7 @@ bytes = "1"
 # 迁移由消费方自己跑。
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "derive", "time", "json"] }
 # 关掉默认 feature(derive / audit / itoa / backend-mysql / backend-postgres / backend-sqlite),只开库代码用到的:
-# derive = repo/tables.rs 的 `#[derive(Iden)]`;backend-postgres = PG 仓储的 `PostgresQueryBuilder`。
+# derive = repo/pg_tables.rs 的 `#[derive(Iden)]`;backend-postgres = PG 仓储的 `PostgresQueryBuilder`。
 sea-query = { version = "1.0", default-features = false, features = ["derive", "backend-postgres"] }
 # with-json:JSONB 列;postgres-array:TEXT[](tags)列。二者经 sea-query-sqlx 透传给 sea-query + sqlx。
 # 运行时 / TLS 不在这里再开一遍:sea-query-sqlx 的 runtime-tokio / tls-rustls 只是原样转发给 sqlx,

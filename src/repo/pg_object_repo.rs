@@ -8,6 +8,7 @@
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
+use serde_json::Value;
 use sqlx::postgres::{PgQueryResult, PgRow};
 use sqlx::{AssertSqlSafe, PgPool};
 use time::OffsetDateTime;
@@ -15,7 +16,7 @@ use uuid::Uuid;
 
 use super::object_repo::{NewObject, ObjectLocation, ObjectRepo};
 use super::pg_support;
-use super::tables::{ContentTable, ObjectMetadataTable, ObjectTable};
+use super::pg_tables::{ContentTable, ObjectMetadataTable, ObjectTable};
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
 use crate::object_status::ObjectStatus;
@@ -52,6 +53,32 @@ impl ObjectRecord {
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
+    }
+}
+
+/// object_metadata 表查询行(字段与 `object_metadata_columns` 一一对应;tenant_id 不查)。
+#[derive(sqlx::FromRow)]
+struct ObjectMetadataRecord {
+    object_id: Uuid,
+    size_bytes: Option<i64>,
+    mime_type: Option<String>,
+    etag: Option<String>,
+    metadata: Value,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+}
+
+impl ObjectMetadataRecord {
+    fn into_entity(self) -> ObjectMetadata {
+        ObjectMetadata {
+            object_id: self.object_id,
+            size_bytes: self.size_bytes,
+            mime_type: self.mime_type,
+            etag: self.etag,
+            metadata: self.metadata,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
     }
 }
 
@@ -383,11 +410,11 @@ impl ObjectRepo for PgObjectRepo {
                 scope,
             ))
             .build_sqlx(PostgresQueryBuilder);
-        let row: Option<ObjectMetadata> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: Option<ObjectMetadataRecord> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
         tx.commit().await.map_err(pg_support::internal)?;
-        row.ok_or(ContentError::NotFound)
+        Ok(row.ok_or(ContentError::NotFound)?.into_entity())
     }
 }

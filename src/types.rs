@@ -3,8 +3,8 @@
 //! 审计字段(created_by/updated_by)与 `deleted_at` 是仓储内部细节,**不上**公开实体
 //! (镜像 idm 的 `User` vs 内部 `UserRow`)。`status` 在域里 typed,仓储在 VARCHAR 边界互转。
 //!
-//! `ContentMetadata` / `ObjectMetadata` 直接 derive `sqlx::FromRow`(无 deleted_at/审计,字段与列一一对应);
-//! `Content` / `Object` 因 `status` 是枚举,改由仓储内部 row 结构(status: String)转换,不在此 derive。
+//! 本模块不认识数据库:PG 仓储在 `repo/pg_*.rs` 里用私有的行结构体读出再转换成这里的实体
+//! (`status` 列在行结构体里是 String,转换时解析成枚举,解析失败 → `ContentError::InvalidStatus`)。
 //!
 //! 实体都 `#[non_exhaustive]`(表结构会随迁移长字段):库外不能用字面量构造,要自己实现仓储端口的,
 //! 用各自的 `new` 建出"刚创建"的实体,再改公开字段。
@@ -69,7 +69,7 @@ impl Content {
 }
 
 /// 内容自由表单元数据(表 `content_metadata`,1:1 挂 content,PK=content_id,upsert)。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ContentMetadata {
     /// 所属内容。
@@ -164,7 +164,7 @@ impl Object {
 }
 
 /// 对象自由表单元数据(表 `object_metadata`,1:1 挂 object,PK=object_id,upsert)。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct ObjectMetadata {
     /// 所属对象。

@@ -48,6 +48,8 @@
   (`clippy.toml` 限两段)、`must_use_candidate` / `return_self_not_must_use`、`missing_panics_doc`、`redundant_clone`、
   `exhaustive_enums` / `exhaustive_structs`;产品代码另有 `#![warn(clippy::unwrap_used)]`(`lib.rs`),测试里的
   `unwrap` / `expect` 放行(`clippy.toml`,指南「Reporting errors」:Tests may use panics for assertions)。
+- 分层:`tests/architecture.rs`(随 `just test` 跑)守 —— 领域类型、端口、服务、内存实现不碰 sqlx / sea-query;
+  行结构体(`*Record`,derive `sqlx::FromRow`)和表标识(`repo/pg_tables.rs`)放 `repo/pg_*.rs`。
 - `RUSTDOCFLAGS=-D warnings cargo doc --no-deps` 无警告(文档里的链接要能解析)。
 - MSRV:`Cargo.toml` 的 `rust-version`(现为 1.94,由 sqlx 0.9 声明的 `rust-version` 决定)由 CI 的 MSRV job 守:
   `cargo +<rust-version> check --lib --all-features --locked`。它和 `rust-toolchain.toml`(开发 / CI 用的版本)是两回事;

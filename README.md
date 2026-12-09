@@ -41,10 +41,10 @@
 
 ```toml
 [dependencies]
-content = { git = "https://github.com/GGGLHHH/rust-content", tag = "v0.5.0" }
+content = { git = "https://github.com/GGGLHHH/rust-content", tag = "v0.6.0" }
 ```
 
-> `v0.5.0` 这个 tag **发版后**才存在(目前已有的 tag 只到 `v0.3.1`);发版前要用当前代码,按提交钉住:
+> 发过版的按 tag 钉。要用 master 上还没发版的提交,按提交钉住:
 > `content = { git = "https://github.com/GGGLHHH/rust-content", rev = "<提交>" }`。
 
 实现仓储端口(或直接用自带的 `InMemory*` / `Pg*`),注入一个 `ObjectStore`,建 `ContentService`,在自己的 handler 里调用。
@@ -84,6 +84,15 @@ let bytes = service.download_content(scope, out.content.id).await?;    // -> Byt
 做审计),返回领域数据;路由、鉴权(谁能用哪个租户 / 谁能改个人内容)、响应格式归消费方。
 
 ## 版本变更
+
+### 0.6.0(元数据类型不再实现 `sqlx::FromRow`;相对 0.5.x **破坏性**)
+
+不兼容的只有一处:`ContentMetadata`、`ObjectMetadata` 不再 derive `sqlx::FromRow`。领域类型、端口、服务、内存实现从此
+不认识数据库:PG 仓储改用 `repo/pg_*.rs` 里私有的行结构体读出再转换,分层由新加的 `tests/architecture.rs` 守(随 `just test` 跑)。
+
+- 只经仓储端口拿这些类型的消费方(如 baserust)不用改代码。
+- 自己写 SQL、直接 `query_as` 成这两个类型的,改成读进自己的行结构体,再用 `new` 建出来后改公开字段。
+- 公开方法签名、行为、迁移都没变。
 
 ### 0.5.1(工程化:edition 2024、依赖 feature 收窄、作用域事务少一次往返;公开 API 与行为不变)
 
