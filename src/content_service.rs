@@ -145,7 +145,7 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         self.contents.get(scope, id).await
     }
 
-    /// **全量更新**内容可编辑字段(PUT)。先查存活再替换。
+    /// **全量更新**内容可编辑字段(PUT)。
     ///
     /// # Errors
     ///
@@ -157,16 +157,20 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         input: UpdateContentInput,
         by: Option<&str>,
     ) -> Result<Content, ContentError> {
-        let existing = self.contents.get(scope, id).await?;
-        let updated = Content {
+        // 不先查一遍:仓储的 `update` 只认 id 和四个可编辑字段(端口契约),看不见的行由它自己报 `NotFound`。
+        // 所以这里的所有者只是占位,落不了库。
+        let now = self.clock.now();
+        let fields = NewContent {
+            owner_id: Uuid::nil(),
             owner_type: input.owner_type,
             name: input.name,
             description: input.description,
             document_type: input.document_type,
-            ..existing
+            derivation_type: None,
+            created_at: now,
         };
         self.contents
-            .update(scope, &updated, self.clock.now(), by)
+            .update(scope, &Content::new(id, scope, fields), now, by)
             .await
     }
 
@@ -548,7 +552,7 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         scope: ContentScope,
         input: SetContentMetadataInput,
     ) -> Result<(), ContentError> {
-        self.contents.get(scope, input.content_id).await?; // 验存在
+        // 不先验存在:仓储的 `set_metadata` 自己验父行,看不见的内容由它报 `NotFound`。
         let now = self.clock.now();
         let metadata = ContentMetadata {
             content_id: input.content_id,
