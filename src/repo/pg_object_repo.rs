@@ -14,13 +14,15 @@ use sqlx::{AssertSqlSafe, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::content_repo::ContentRepo;
 use super::object_repo::{NewObject, ObjectLocation, ObjectRepo};
 use super::pg_rows::ObjectRecord;
 use super::pg_tables::{ContentTable, ObjectMetadataTable, ObjectTable};
-use super::{pg_rows, pg_support};
+use super::{pg_merged, pg_rows, pg_support};
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
 use crate::object_status::ObjectStatus;
+use crate::opened_content::OpenedContent;
 use crate::types::{Object, ObjectMetadata};
 
 /// object_metadata 表查询行(字段与 `object_metadata_columns` 一一对应;tenant_id 不查)。
@@ -330,5 +332,25 @@ impl ObjectRepo for PgObjectRepo {
             .map_err(pg_support::internal)?;
         pg_support::finish_read(tx);
         Ok(row.ok_or(ContentError::NotFound)?.into_entity())
+    }
+
+    #[tracing::instrument(name = "pg.object.open_content", skip_all)]
+    async fn open_content(
+        &self,
+        _contents: &dyn ContentRepo,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        pg_merged::open_content(&self.pool, scope, content_id).await
+    }
+
+    #[tracing::instrument(name = "pg.object.open_content_without_metadata", skip_all)]
+    async fn open_content_without_metadata(
+        &self,
+        _contents: &dyn ContentRepo,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        pg_merged::open_content_without_metadata(&self.pool, scope, content_id).await
     }
 }

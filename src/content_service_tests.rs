@@ -1,6 +1,8 @@
 //! [`ContentService`] 的单元测试(内存仓储 + 内存对象存储)。`content_service.rs` 用 `#[path]` 把本文件挂成它的
 //! `mod tests`(测试占了原文件的大半;这样 `content_service.rs` 仍是单文件的叶子模块)。
 
+use std::collections::HashMap;
+use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,10 +24,12 @@ use crate::input::{
 };
 use crate::object_status::ObjectStatus;
 use crate::object_store::{ObjectStore, StoredObjectMetadata, UploadRequest};
+use crate::opened_content::OpenedContent;
 use crate::repo::{
     ContentRepo, InMemoryContentRepo, InMemoryObjectRepo, NewContent, NewObject, ObjectLocation,
     ObjectRepo,
 };
+use crate::types::{Content, ContentMetadata, Object, ObjectMetadata};
 
 /// 单测默认作用域:默认租户。
 const SCOPE: ContentScope = ContentScope::Tenant(DEFAULT_TENANT_ID);
@@ -921,4 +925,344 @@ async fn object_soft_delete_uses_given_time() {
     let (deleted, deleted_at) = objects.raw_row(object.id).expect("软删只打标记,行还在");
     assert_eq!(deleted_at, Some(T2));
     assert_eq!((deleted.created_at, deleted.updated_at), (T1, T2));
+}
+
+/// 记下被调了哪些方法的仓储:钉住「一个用例调几次仓储」。PG 上每次调用就是一个事务,
+/// 谁在服务里多加一次查询,下面的用例就会红。
+struct Recorded<R> {
+    inner: R,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl<R> Recorded<R> {
+    fn record(&self, call: &'static str) {
+        self.calls.lock().expect("调用记录的锁不应中毒").push(call);
+    }
+}
+
+#[async_trait]
+impl<R: ContentRepo> ContentRepo for Recorded<R> {
+    async fn create(
+        &self,
+        scope: ContentScope,
+        content: NewContent,
+        by: Option<&str>,
+    ) -> Result<Content, ContentError> {
+        self.record("contents.create");
+        self.inner.create(scope, content, by).await
+    }
+    async fn get(&self, scope: ContentScope, id: Uuid) -> Result<Content, ContentError> {
+        self.record("contents.get");
+        self.inner.get(scope, id).await
+    }
+    async fn get_many(
+        &self,
+        scope: ContentScope,
+        ids: &[Uuid],
+    ) -> Result<Vec<Content>, ContentError> {
+        self.record("contents.get_many");
+        self.inner.get_many(scope, ids).await
+    }
+    async fn update(
+        &self,
+        scope: ContentScope,
+        content: &Content,
+        at: OffsetDateTime,
+        by: Option<&str>,
+    ) -> Result<Content, ContentError> {
+        self.record("contents.update");
+        self.inner.update(scope, content, at, by).await
+    }
+    async fn set_status(
+        &self,
+        scope: ContentScope,
+        id: Uuid,
+        status: ContentStatus,
+        at: OffsetDateTime,
+        by: Option<&str>,
+    ) -> Result<(), ContentError> {
+        self.record("contents.set_status");
+        self.inner.set_status(scope, id, status, at, by).await
+    }
+    async fn soft_delete(
+        &self,
+        scope: ContentScope,
+        id: Uuid,
+        at: OffsetDateTime,
+        by: Option<&str>,
+    ) -> Result<(), ContentError> {
+        self.record("contents.soft_delete");
+        self.inner.soft_delete(scope, id, at, by).await
+    }
+    async fn list(
+        &self,
+        scope: ContentScope,
+        owner_id: Uuid,
+    ) -> Result<Vec<Content>, ContentError> {
+        self.record("contents.list");
+        self.inner.list(scope, owner_id).await
+    }
+    async fn set_metadata(
+        &self,
+        scope: ContentScope,
+        metadata: ContentMetadata,
+    ) -> Result<(), ContentError> {
+        self.record("contents.set_metadata");
+        self.inner.set_metadata(scope, metadata).await
+    }
+    async fn get_metadata(
+        &self,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<ContentMetadata, ContentError> {
+        self.record("contents.get_metadata");
+        self.inner.get_metadata(scope, content_id).await
+    }
+    async fn get_metadata_many(
+        &self,
+        scope: ContentScope,
+        ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, ContentMetadata>, ContentError> {
+        self.record("contents.get_metadata_many");
+        self.inner.get_metadata_many(scope, ids).await
+    }
+}
+
+/// 合并方法只记一笔,里面怎么拼交给 `inner`(它自己调自己,不再经过记录器);对内容仓储的调用照记。
+#[async_trait]
+impl<R: ObjectRepo> ObjectRepo for Recorded<R> {
+    async fn create(
+        &self,
+        scope: ContentScope,
+        object: NewObject,
+        by: Option<&str>,
+    ) -> Result<Object, ContentError> {
+        self.record("objects.create");
+        self.inner.create(scope, object, by).await
+    }
+    async fn get(&self, scope: ContentScope, id: Uuid) -> Result<Object, ContentError> {
+        self.record("objects.get");
+        self.inner.get(scope, id).await
+    }
+    async fn list_by_content(
+        &self,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<Vec<Object>, ContentError> {
+        self.record("objects.list_by_content");
+        self.inner.list_by_content(scope, content_id).await
+    }
+    async fn get_by_location(
+        &self,
+        scope: ContentScope,
+        location: &ObjectLocation,
+    ) -> Result<Object, ContentError> {
+        self.record("objects.get_by_location");
+        self.inner.get_by_location(scope, location).await
+    }
+    async fn set_status(
+        &self,
+        scope: ContentScope,
+        id: Uuid,
+        status: ObjectStatus,
+        at: OffsetDateTime,
+        by: Option<&str>,
+    ) -> Result<(), ContentError> {
+        self.record("objects.set_status");
+        self.inner.set_status(scope, id, status, at, by).await
+    }
+    async fn soft_delete(
+        &self,
+        scope: ContentScope,
+        id: Uuid,
+        at: OffsetDateTime,
+        by: Option<&str>,
+    ) -> Result<(), ContentError> {
+        self.record("objects.soft_delete");
+        self.inner.soft_delete(scope, id, at, by).await
+    }
+    async fn set_metadata(
+        &self,
+        scope: ContentScope,
+        metadata: ObjectMetadata,
+    ) -> Result<(), ContentError> {
+        self.record("objects.set_metadata");
+        self.inner.set_metadata(scope, metadata).await
+    }
+    async fn get_metadata(
+        &self,
+        scope: ContentScope,
+        object_id: Uuid,
+    ) -> Result<ObjectMetadata, ContentError> {
+        self.record("objects.get_metadata");
+        self.inner.get_metadata(scope, object_id).await
+    }
+    async fn open_content(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        self.record("objects.open_content");
+        self.inner.open_content(contents, scope, content_id).await
+    }
+    async fn open_content_without_metadata(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        self.record("objects.open_content_without_metadata");
+        self.inner
+            .open_content_without_metadata(contents, scope, content_id)
+            .await
+    }
+}
+
+/// 端口是 `Arc<dyn …>` 的服务 + 调用记录。顺带钉住 `Arc<T>` 的转发实现**也转发有默认实现的方法**:
+/// 漏了的话,默认实现会直接调逐个的方法,记录里就没有那一笔合并调用(PG 的合并语句也就用不上)。
+struct RecordedService {
+    service: DynService,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl RecordedService {
+    fn new() -> Self {
+        let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+        let contents: Arc<dyn ContentRepo> = Arc::new(Recorded {
+            inner: InMemoryContentRepo::new(),
+            calls: Arc::clone(&calls),
+        });
+        let objects: Arc<dyn ObjectRepo> = Arc::new(Recorded {
+            inner: InMemoryObjectRepo::new(),
+            calls: Arc::clone(&calls),
+        });
+        let store: Arc<dyn ObjectStore> = Arc::new(UrlStore(InMemoryObjectStore::new()));
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let service = ContentService::builder(contents, objects, store)
+            .clock(clock)
+            .build();
+        Self { service, calls }
+    }
+
+    /// 取走到现在为止的调用记录。
+    fn take_calls(&self) -> Vec<&'static str> {
+        mem::take(&mut *self.calls.lock().expect("调用记录的锁不应中毒"))
+    }
+}
+
+/// 打开一条内容:合并方法本身 + 它的逐步写法对内容仓储的两次读(PG 实现没有后两笔)。
+const OPEN: [&str; 3] = [
+    "objects.open_content",
+    "contents.get",
+    "contents.get_metadata",
+];
+
+/// 不带元数据地打开:少最后那次读。
+const OPEN_WITHOUT_METADATA: [&str; 2] = ["objects.open_content_without_metadata", "contents.get"];
+
+/// 读字节的几条路都只打开一次内容,用不到元数据的不读它;打开之后(`*_opened`)不再碰仓储。
+#[tokio::test]
+async fn reads_open_the_content_once() {
+    let recorded = RecordedService::new();
+    let service = &recorded.service;
+    let id = service
+        .upload_content(SCOPE, upload_input(b"x"), None)
+        .await
+        .unwrap()
+        .content
+        .id;
+    recorded.take_calls();
+
+    service.preview_content(SCOPE, id).await.unwrap();
+    assert_eq!(recorded.take_calls(), OPEN, "preview_content");
+    service.download_url(SCOPE, id).await.unwrap();
+    assert_eq!(recorded.take_calls(), OPEN, "download_url");
+    let bare = OPEN_WITHOUT_METADATA;
+    service.download_content(SCOPE, id).await.unwrap();
+    assert_eq!(recorded.take_calls(), bare, "download_content");
+    service.preview_url(SCOPE, id).await.unwrap();
+    assert_eq!(recorded.take_calls(), bare, "preview_url");
+    service.confirm_upload(SCOPE, id, None).await.unwrap();
+    assert_eq!(recorded.take_calls(), bare, "已销账的再销一次");
+
+    let opened = service.open_content(SCOPE, id).await.unwrap();
+    assert_eq!(recorded.take_calls(), OPEN);
+    service.download_opened(&opened).await.unwrap();
+    service.preview_url_opened(&opened).await.unwrap();
+    service.download_url_opened(&opened).await.unwrap();
+    assert!(recorded.take_calls().is_empty(), "取好之后不再查库");
+}
+
+/// 不带元数据打开的内容:要用到元数据的签下载地址报 `Internal`(不会悄悄退回对象行上的原始文件名),别的照常。
+#[tokio::test]
+async fn opened_without_metadata_refuses_only_what_needs_it() {
+    let recorded = RecordedService::new();
+    let service = &recorded.service;
+    let uploaded = service.upload_content(SCOPE, upload_input(b"x"), None);
+    let id = uploaded.await.unwrap().content.id;
+    recorded.take_calls();
+
+    let opened = service
+        .open_content_without_metadata(SCOPE, id)
+        .await
+        .unwrap();
+    assert_eq!(recorded.take_calls(), OPEN_WITHOUT_METADATA);
+    assert_eq!(&service.download_opened(&opened).await.unwrap()[..], b"x");
+    assert!(service.preview_url_opened(&opened).await.unwrap().is_some());
+    let signed = service.download_url_opened(&opened).await;
+    assert!(matches!(signed, Err(ContentError::Internal(_))));
+    service.confirm_opened(SCOPE, opened, None).await.unwrap();
+    assert!(recorded.take_calls().is_empty(), "取好之后不再查库");
+}
+
+/// 编辑类用例各调一次仓储,不先读一遍。
+#[tokio::test]
+async fn edits_call_the_repository_once() {
+    let recorded = RecordedService::new();
+    let service = &recorded.service;
+    let content = service
+        .create_content(SCOPE, CreateContentInput::new(Uuid::now_v7()), None)
+        .await
+        .unwrap();
+    assert_eq!(recorded.take_calls(), ["contents.create"]);
+    service
+        .update_content(SCOPE, content.id, UpdateContentInput::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(recorded.take_calls(), ["contents.update"]);
+    service
+        .set_content_metadata(SCOPE, SetContentMetadataInput::new(content.id))
+        .await
+        .unwrap();
+    assert_eq!(recorded.take_calls(), ["contents.set_metadata"]);
+    service
+        .delete_content(SCOPE, content.id, None)
+        .await
+        .unwrap();
+    assert_eq!(recorded.take_calls(), ["contents.soft_delete"]);
+}
+
+/// `Box<T>` 的转发实现同样转发合并方法。
+#[tokio::test]
+async fn boxed_object_repo_forwards_merged_methods() {
+    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
+    let objects: Box<dyn ObjectRepo> = Box::new(Recorded {
+        inner: InMemoryObjectRepo::new(),
+        calls: Arc::clone(&calls),
+    });
+    let contents = InMemoryContentRepo::new();
+    let missing = Uuid::now_v7();
+    let opened = objects.open_content(&contents, SCOPE, missing).await;
+    assert!(matches!(opened, Err(ContentError::NotFound)));
+    let opened = objects.open_content_without_metadata(&contents, SCOPE, missing);
+    assert!(matches!(opened.await, Err(ContentError::NotFound)));
+    let calls = calls.lock().expect("调用记录的锁不应中毒");
+    assert_eq!(
+        *calls,
+        [
+            "objects.open_content",
+            "objects.open_content_without_metadata"
+        ]
+    );
 }

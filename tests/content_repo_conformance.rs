@@ -495,6 +495,7 @@ async fn assert_invisible(
         seeded.object_key.as_str(),
     );
     assert!(is_not_found(contents.get(other, cid).await));
+    assert_open_is_not_found(contents, objects, other, cid).await;
     assert!(contents.get_many(other, &[cid]).await.unwrap().is_empty());
     assert!(contents.list(other, owner).await.unwrap().is_empty());
     assert!(is_not_found(contents.get_metadata(other, cid).await));
@@ -659,6 +660,123 @@ async fn tenant_scope_invisible_to_personal_scope_contract(
     assert_untouched(contents, objects, t, &seeded).await;
 }
 
+/// 两种合并读此刻的结果 = 分三次读(内容、元数据、对象列表)拼起来的;不带元数据的那种,取元数据报 `Internal`。
+async fn assert_opened_like_separate_reads(
+    contents: &impl ContentRepo,
+    objects: &impl ObjectRepo,
+    scope: ContentScope,
+    content_id: Uuid,
+) {
+    let opened = objects
+        .open_content(contents, scope, content_id)
+        .await
+        .unwrap();
+    let content = contents.get(scope, content_id).await.unwrap();
+    assert_eq!(opened.content, content);
+    let metadata = contents.get_metadata(scope, content_id).await.ok();
+    assert_eq!(opened.metadata().unwrap(), metadata.as_ref());
+    assert_eq!(opened.clone().into_metadata().unwrap(), metadata);
+    let listed = objects.list_by_content(scope, content_id).await.unwrap();
+    assert_eq!(opened.objects().unwrap(), listed);
+    assert_eq!(opened.into_objects().unwrap(), listed);
+
+    let bare = objects
+        .open_content_without_metadata(contents, scope, content_id)
+        .await
+        .unwrap();
+    assert_eq!(bare.content, content);
+    assert_eq!(bare.objects().unwrap(), listed);
+    assert!(matches!(bare.metadata(), Err(ContentError::Internal(_))));
+}
+
+/// 两种合并读都看不见这条内容(→ `NotFound`)。
+async fn assert_open_is_not_found(
+    contents: &impl ContentRepo,
+    objects: &impl ObjectRepo,
+    scope: ContentScope,
+    content_id: Uuid,
+) {
+    let opened = objects.open_content(contents, scope, content_id).await;
+    assert!(is_not_found(opened));
+    let bare = objects.open_content_without_metadata(contents, scope, content_id);
+    assert!(is_not_found(bare.await));
+}
+
+/// 合并读:内容生命周期的每一步都和分三次读一模一样 —— 没有元数据、没有对象、多个对象(建序、去掉已软删的)、
+/// 各字段填满;同作用域的别的内容不混进来;软删后 → `NotFound`。
+async fn open_content_contract(contents: &impl ContentRepo, objects: &impl ObjectRepo) {
+    for scope in [tenant(), ContentScope::Personal] {
+        let owner = Uuid::now_v7();
+        assert_open_is_not_found(contents, objects, scope, Uuid::now_v7()).await;
+        // 同一作用域里另有一条齐全的内容:下面每一步都不该看到它的行
+        seed_one(contents, objects, scope, owner).await;
+
+        let mut new = new_content(owner, "opened");
+        new.owner_type = Some("user".into());
+        new.description = Some("描述".into());
+        new.document_type = Some("pdf".into());
+        new.derivation_type = Some("original".into());
+        let id = contents.create(scope, new, None).await.unwrap().id;
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        let opened = objects.open_content(contents, scope, id).await.unwrap();
+        assert_eq!(opened.metadata().unwrap(), None, "没写过元数据不算错");
+        assert!(opened.objects().unwrap().is_empty(), "没有对象不算错");
+
+        let mut metadata = content_metadata(id, i64::MAX);
+        metadata.tags = vec!["带,逗号".into(), "\"quoted\"".into(), String::new()];
+        metadata.file_name = Some("f".into());
+        metadata.mime_type = Some("text/plain".into());
+        metadata.checksum = Some("c".into());
+        metadata.checksum_algorithm = Some("sha256".into());
+        metadata.metadata = serde_json::json!({"a": [1, {"b": null}], "中文": "值"});
+        contents.set_metadata(scope, metadata).await.unwrap();
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+
+        let mut ids = Vec::new();
+        for index in 0..4 {
+            let mut object = new_object(id, &format!("{id}/{index}"));
+            object.storage_class = Some("cold".into());
+            object.file_name = Some(format!("{index}.bin"));
+            object.object_type = Some("part".into());
+            ids.push(objects.create(scope, object, None).await.unwrap().id);
+            assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        }
+        for (object_id, status) in [
+            (ids[0], ObjectStatus::Failed),
+            (ids[1], ObjectStatus::Uploaded),
+            (ids[2], ObjectStatus::Uploaded),
+        ] {
+            objects
+                .set_status(scope, object_id, status, now(), None)
+                .await
+                .unwrap();
+        }
+        contents
+            .set_status(scope, id, ContentStatus::Uploaded, now(), None)
+            .await
+            .unwrap();
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        let opened = objects.open_content(contents, scope, id).await.unwrap();
+        assert_eq!(opened.objects().unwrap().len(), 4);
+        assert_eq!(
+            opened.primary_object().unwrap().id,
+            ids[1],
+            "主对象 = 最早建的已上传对象"
+        );
+
+        objects
+            .soft_delete(scope, ids[1], now(), None)
+            .await
+            .unwrap();
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        let opened = objects.open_content(contents, scope, id).await.unwrap();
+        assert_eq!(opened.primary_object().unwrap().id, ids[2]);
+
+        contents.soft_delete(scope, id, now(), None).await.unwrap();
+        assert_open_is_not_found(contents, objects, scope, id).await;
+    }
+}
+
 fn is_invalid<T>(r: Result<T, ContentError>) -> bool {
     matches!(r, Err(ContentError::InvalidInput(_)))
 }
@@ -677,6 +795,11 @@ async fn nil_tenant_rejected_contract(contents: &impl ContentRepo, objects: &imp
     assert!(is_invalid(contents.list(nil, owner).await));
     assert!(is_invalid(contents.get_many(nil, &[Uuid::now_v7()]).await));
     assert!(is_invalid(objects.get(nil, Uuid::now_v7()).await));
+    assert!(is_invalid(
+        objects.open_content(contents, nil, Uuid::now_v7()).await
+    ));
+    let bare = objects.open_content_without_metadata(contents, nil, Uuid::now_v7());
+    assert!(is_invalid(bare.await));
     // 合法租户建的内容,拿 nil 作用域也碰不到(报 InvalidInput,而不是"看见")。
     let c = contents
         .create(tenant(), new_content(owner, "ok"), None)
@@ -941,6 +1064,12 @@ mod memory {
     }
 
     #[tokio::test]
+    async fn open_content() {
+        let (c, o) = repos();
+        open_content_contract(&c, &o).await;
+    }
+
+    #[tokio::test]
     async fn nil_tenant_rejected() {
         let (c, o) = repos();
         nil_tenant_rejected_contract(&c, &o).await;
@@ -1142,6 +1271,54 @@ mod pg {
         let p = bootstrap(opts, conn).await;
         let (c, o) = repos(&p);
         tenant_scope_invisible_to_personal_scope_contract(&c, &o).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn open_content(opts: PgPoolOptions, conn: PgConnectOptions) {
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        open_content_contract(&c, &o).await;
+    }
+
+    /// 合并读里三张表**各自**按作用域过滤:挂在 A 的内容下、但 `tenant_id` 写成 B 的元数据 / 对象行(FK 检查不受 RLS 约束,
+    /// 直接写 SQL 造得出来),A 打开时当作没有,B 也打不开这条内容 —— 和分三次读一样。
+    #[sqlx::test(migrations = false)]
+    async fn open_content_filters_every_table_by_scope(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        let (a, b) = (tenant(), tenant());
+        let id = c
+            .create(a, new_content(Uuid::now_v7(), "a"), None)
+            .await
+            .unwrap()
+            .id;
+        let tenant_b = b.tenant_id().unwrap();
+        let mut tx = p.rt.begin().await.unwrap();
+        set_tenant(&mut tx, tenant_b).await;
+        for sql in [
+            "insert into content_metadata (content_id, tenant_id, file_name) values ($1, $2, 'b')",
+            "insert into object (id, content_id, tenant_id, storage_backend_name, object_key, status)
+             values (gen_random_uuid(), $1, $2, 'memory', 'b', 'uploaded')",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(tenant_b)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        assert_opened_like_separate_reads(&c, &o, a, id).await;
+        let opened = o.open_content(&c, a, id).await.unwrap();
+        assert_eq!(opened.metadata().unwrap(), None);
+        assert!(opened.objects().unwrap().is_empty());
+        for other in [b, ContentScope::Personal] {
+            assert_open_is_not_found(&c, &o, other, id).await;
+        }
     }
 
     #[sqlx::test(migrations = false)]
@@ -1518,6 +1695,10 @@ mod pg {
                 o.get_by_location(scope, &location("nowhere")),
                 o.get_metadata(scope, object_id),
                 o.get_metadata(scope, missing),
+                o.open_content(&c, scope, content_id),
+                o.open_content(&c, scope, missing),
+                o.open_content_without_metadata(&c, scope, content_id),
+                o.open_content_without_metadata(&c, scope, missing),
             );
             clean_after!(
                 c.create(scope, new_content(owner, "another"), None),
@@ -1566,8 +1747,8 @@ mod pg {
             for polls in 0..8 {
                 cancel_after(c.get(scope, seeded.content_id), polls).await;
                 assert_clean(&pool, &p.owner, &format!("get 推进 {polls} 次后取消")).await;
-                cancel_after(o.list_by_content(scope, seeded.content_id), polls).await;
-                assert_clean(&pool, &p.owner, &format!("列对象推进 {polls} 次后取消")).await;
+                cancel_after(o.open_content(&c, scope, seeded.content_id), polls).await;
+                assert_clean(&pool, &p.owner, &format!("合并读推进 {polls} 次后取消")).await;
             }
         }
     }

@@ -3,6 +3,8 @@
 
 use sea_query::{Expr, InsertStatement, OnConflict, Query, SelectStatement};
 use serde_json::Value;
+use sqlx::postgres::PgRow;
+use sqlx::{Error, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -94,6 +96,30 @@ impl ContentMetadataRecord {
     }
 }
 
+impl ContentMetadataRecord {
+    /// 和别的表并排取回时,列名前加的前缀。
+    pub(super) const PREFIX: &'static str = "metadata_";
+
+    /// 从左连的结果里取(列名带 [`Self::PREFIX`]);没连上(各列都是 NULL)→ `None`。
+    pub(super) fn from_prefixed(row: &PgRow) -> Result<Option<Self>, Error> {
+        let Some(content_id) = row.try_get("metadata_content_id")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            content_id,
+            tags: row.try_get("metadata_tags")?,
+            file_size: row.try_get("metadata_file_size")?,
+            file_name: row.try_get("metadata_file_name")?,
+            mime_type: row.try_get("metadata_mime_type")?,
+            checksum: row.try_get("metadata_checksum")?,
+            checksum_algorithm: row.try_get("metadata_checksum_algorithm")?,
+            metadata: row.try_get("metadata_metadata")?,
+            created_at: row.try_get("metadata_created_at")?,
+            updated_at: row.try_get("metadata_updated_at")?,
+        }))
+    }
+}
+
 /// content_metadata 的 SELECT 列(tenant_id 不上公开类型)。
 pub(super) fn content_metadata_columns() -> [ContentMetadataTable; 10] {
     [
@@ -141,6 +167,31 @@ impl ObjectRecord {
             created_at: self.created_at,
             updated_at: self.updated_at,
         })
+    }
+}
+
+impl ObjectRecord {
+    /// 和别的表并排取回时,列名前加的前缀。
+    pub(super) const PREFIX: &'static str = "object_";
+
+    /// 从左连的结果里取(列名带 [`Self::PREFIX`]);没连上(各列都是 NULL)→ `None`。
+    pub(super) fn from_prefixed(row: &PgRow) -> Result<Option<Self>, Error> {
+        let Some(id) = row.try_get("object_id")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            id,
+            content_id: row.try_get("object_content_id")?,
+            storage_backend_name: row.try_get("object_storage_backend_name")?,
+            storage_class: row.try_get("object_storage_class")?,
+            object_key: row.try_get("object_object_key")?,
+            file_name: row.try_get("object_file_name")?,
+            version: row.try_get("object_version")?,
+            object_type: row.try_get("object_object_type")?,
+            status: row.try_get("object_status")?,
+            created_at: row.try_get("object_created_at")?,
+            updated_at: row.try_get("object_updated_at")?,
+        }))
     }
 }
 

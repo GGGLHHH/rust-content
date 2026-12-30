@@ -1117,6 +1117,78 @@ async fn metadata_in_reads(flow: &Flow) {
     assert_eq!(download.unwrap(), Some(format!("get/{key}?dl=-")));
 }
 
+/// 先打开再用 `*_opened` 方法,和按 id 的同名方法结果一样(含报哪一类错);不带元数据打开的,只有签下载地址不能用
+/// —— 而且状态、对象的判断仍排在它前面。
+async fn opened_methods_match_by_id_methods(flow: &Flow) {
+    for scope in [tenant(), ContentScope::Personal] {
+        flow.reset();
+        for status in NOT_READABLE.into_iter().chain(READABLE) {
+            let content = flow.seed_content(scope, status).await;
+            for object in [
+                None,
+                Some(ObjectStatus::Created),
+                Some(ObjectStatus::Uploaded),
+            ] {
+                if let Some(object_status) = object {
+                    flow.seed_object(scope, content.id, object_status, b"bytes")
+                        .await;
+                }
+                let opened = flow.service.open_content(scope, content.id).await.unwrap();
+                assert_eq!(opened.content, content, "打开时不判状态");
+                let download = flow.service.download_opened(&opened).await;
+                let preview_url = flow.service.preview_url_opened(&opened).await;
+                let download_url = flow.service.download_url_opened(&opened).await;
+                let [by_id, _, by_id_preview_url, by_id_download_url] =
+                    flow.read_kinds(scope, content.id).await;
+                assert_eq!(
+                    [kind(&download), kind(&preview_url), kind(&download_url)],
+                    [by_id, by_id_preview_url, by_id_download_url],
+                    "{status} / {object:?}"
+                );
+                if by_id == "Ok" {
+                    assert_eq!(&download.unwrap()[..], b"bytes");
+                    let by_id = flow.service.preview_url(scope, content.id).await;
+                    assert_eq!(preview_url.unwrap(), by_id.unwrap());
+                    let by_id = flow.service.download_url(scope, content.id).await;
+                    assert_eq!(download_url.unwrap(), by_id.unwrap());
+                }
+
+                let bare = flow
+                    .service
+                    .open_content_without_metadata(scope, content.id);
+                let bare = bare.await.unwrap();
+                assert_eq!(bare.content, content);
+                let download = flow.service.download_opened(&bare).await;
+                let preview_url = flow.service.preview_url_opened(&bare).await;
+                let download_url = flow.service.download_url_opened(&bare).await;
+                let expected = match by_id_download_url {
+                    "Ok" => "Internal",
+                    other => other,
+                };
+                assert_eq!(
+                    [kind(&download), kind(&preview_url), kind(&download_url)],
+                    [by_id, by_id_preview_url, expected],
+                    "不带元数据:{status} / {object:?}"
+                );
+            }
+        }
+    }
+
+    // 打开的是那一刻的快照:之后内容被软删,手里这份照样能签地址、取字节
+    let scope = tenant();
+    let content = flow.seed_content(scope, ContentStatus::Uploaded).await;
+    flow.seed_object(scope, content.id, ObjectStatus::Uploaded, b"bytes")
+        .await;
+    let opened = flow.service.open_content(scope, content.id).await.unwrap();
+    flow.service
+        .delete_content(scope, content.id, None)
+        .await
+        .unwrap();
+    assert_eq!(kind(&flow.service.download_opened(&opened).await), "Ok");
+    let reopened = flow.service.open_content(scope, content.id).await;
+    assert_eq!(kind(&reopened), "NotFound");
+}
+
 /// 批量读:空集、查不到的、别的作用域的、重复的 id、上千个 id。
 async fn batch_reads(flow: &Flow) {
     flow.reset();
@@ -1522,6 +1594,7 @@ contract_entries!(
     read_guard_order,
     reads_use_first_uploaded_object,
     metadata_in_reads,
+    opened_methods_match_by_id_methods,
     batch_reads,
     list_order_and_bounds,
     update_content,

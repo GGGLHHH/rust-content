@@ -29,11 +29,13 @@ mod in_memory_content_repo;
 mod in_memory_object_repo;
 mod object_repo;
 mod pg_content_repo;
+mod pg_merged;
 mod pg_object_repo;
 mod pg_rows;
 mod pg_support;
 mod pg_tables;
 mod scoped_metadata;
+mod stepwise;
 
 pub use content_repo::{ContentRepo, NewContent};
 pub use in_memory_content_repo::InMemoryContentRepo;

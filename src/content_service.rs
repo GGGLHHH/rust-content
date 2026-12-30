@@ -29,6 +29,7 @@ use crate::input::{
 use crate::object_key;
 use crate::object_status::ObjectStatus;
 use crate::object_store::{ObjectStore, UploadRequest};
+use crate::opened_content::OpenedContent;
 use crate::outcome::{PrepareOutcome, Preview, UploadOutcome};
 use crate::repo::{ContentRepo, NewContent, NewObject, ObjectRepo};
 use crate::types::{Content, ContentMetadata, Object, ObjectMetadata};
@@ -401,16 +402,34 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         content_id: Uuid,
         by: Option<&str>,
     ) -> Result<Content, ContentError> {
-        let content = self.contents.get(scope, content_id).await?;
+        let opened = self
+            .open_content_without_metadata(scope, content_id)
+            .await?;
+        self.confirm_opened(scope, opened, by).await
+    }
+
+    /// 同 [`Self::confirm_upload`],内容已经用 [`Self::open_content_without_metadata`] 或 [`Self::open_content`]
+    /// (同一个 `scope`)取好。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::confirm_upload`]。
+    pub async fn confirm_opened(
+        &self,
+        scope: ContentScope,
+        opened: OpenedContent,
+        by: Option<&str>,
+    ) -> Result<Content, ContentError> {
         // 幂等 early-return 覆盖**全部已过账状态**(= 可下载的集合):
         // 只查 Uploaded 会让迟到的 confirm 重试把 Processed/Archived 回卷成 Uploaded —— 状态机倒车。
-        if content.status.is_downloadable() {
-            return Ok(content);
+        if opened.content.status.is_downloadable() {
+            return Ok(opened.content);
         }
+        let content_id = opened.content.id;
         // 找 prepare 占的格子。也接受 Uploaded:上次 confirm 在"object 已翻、content 未翻"
         // 之间崩掉,重试要能续走(整个方法幂等到崩溃恢复,不只幂等到成功重放)。
-        let objects = self.objects.list_by_content(scope, content_id).await?;
-        let target = objects
+        let target = opened
+            .into_objects()?
             .into_iter()
             .find(|object| {
                 matches!(
@@ -450,6 +469,41 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         self.contents.get(scope, content_id).await
     }
 
+    /// **打开一条内容**:内容行、元数据、全部存活对象一次取齐(PG 上是一条 SQL),之后的判断和读字节都不用再查库。
+    ///
+    /// 只判看不看得见,不判状态 —— 调用方先看 `opened.content` 判归属,过了再把它交给 `*_opened` 方法:
+    /// [`Self::download_opened`]、[`Self::preview_url_opened`]、[`Self::download_url_opened`]、[`Self::confirm_opened`]。
+    /// 其中只有 `download_url_opened` 要用元数据;用不到的接口改用 [`Self::open_content_without_metadata`]。
+    ///
+    /// # Errors
+    ///
+    /// 不存在 / 已软删 / 别的作用域 → `NotFound`。
+    pub async fn open_content(
+        &self,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        self.objects
+            .open_content(&self.contents, scope, content_id)
+            .await
+    }
+
+    /// 同 [`Self::open_content`],但**不读元数据**:自由表单多大都不拖慢列对象、销账、取字节、签预览地址。
+    /// 这样打开的内容再去取元数据([`OpenedContent::metadata`]、[`Self::download_url_opened`])会报 `Internal`。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::open_content`]。
+    pub async fn open_content_without_metadata(
+        &self,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        self.objects
+            .open_content_without_metadata(&self.contents, scope, content_id)
+            .await
+    }
+
     /// 下载内容主对象的字节(Go `DownloadContent` 流)。
     ///
     /// # Errors
@@ -461,7 +515,19 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         scope: ContentScope,
         content_id: Uuid,
     ) -> Result<Bytes, ContentError> {
-        let target = self.primary_object(scope, content_id).await?;
+        let opened = self
+            .open_content_without_metadata(scope, content_id)
+            .await?;
+        self.download_opened(&opened).await
+    }
+
+    /// 同 [`Self::download_content`],内容已经取好(带不带元数据都行)。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`OpenedContent::primary_object`];后端取不到 → `Storage`。
+    pub async fn download_opened(&self, opened: &OpenedContent) -> Result<Bytes, ContentError> {
+        let target = opened.primary_object()?;
         self.store.download(&target.object_key).await
     }
 
@@ -472,19 +538,15 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
     ///
     /// # Errors
     ///
-    /// 同 [`Self::download_content`];读元数据的其它错误也上抛。
+    /// 同 [`Self::download_content`]。
     pub async fn preview_content(
         &self,
         scope: ContentScope,
         content_id: Uuid,
     ) -> Result<Preview, ContentError> {
-        let target = self.primary_object(scope, content_id).await?;
-        let data = self.store.download(&target.object_key).await?;
-        let metadata = match self.contents.get_metadata(scope, content_id).await {
-            Ok(metadata) => Some(metadata),
-            Err(ContentError::NotFound) => None,
-            Err(error) => return Err(error),
-        };
+        let opened = self.open_content(scope, content_id).await?;
+        let data = self.download_opened(&opened).await?;
+        let metadata = opened.into_metadata()?;
         Ok(Preview { data, metadata })
     }
 
@@ -498,7 +560,22 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         scope: ContentScope,
         content_id: Uuid,
     ) -> Result<Option<String>, ContentError> {
-        let target = self.primary_object(scope, content_id).await?;
+        let opened = self
+            .open_content_without_metadata(scope, content_id)
+            .await?;
+        self.preview_url_opened(&opened).await
+    }
+
+    /// 同 [`Self::preview_url`],内容已经取好(带不带元数据都行)。`Ok(None)` → 回退 [`Self::download_opened`]。
+    ///
+    /// # Errors
+    ///
+    /// 见 [`OpenedContent::primary_object`];签名真失败 → `Storage`。
+    pub async fn preview_url_opened(
+        &self,
+        opened: &OpenedContent,
+    ) -> Result<Option<String>, ContentError> {
+        let target = opened.primary_object()?;
         self.store.preview_url(&target.object_key).await
     }
 
@@ -514,32 +591,25 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         scope: ContentScope,
         content_id: Uuid,
     ) -> Result<Option<String>, ContentError> {
-        let target = self.primary_object(scope, content_id).await?;
-        let metadata_file_name = match self.contents.get_metadata(scope, content_id).await {
-            Ok(metadata) => metadata.file_name,
-            Err(ContentError::NotFound) => None,
-            Err(error) => return Err(error),
-        };
-        let file_name = metadata_file_name.or(target.file_name);
-        self.store
-            .download_url(&target.object_key, file_name.as_deref())
-            .await
+        let opened = self.open_content(scope, content_id).await?;
+        self.download_url_opened(&opened).await
     }
 
-    /// 状态闸 + 主对象选择(download / preview / URL 三路共用,一处收口):
-    /// 内容存在 → 状态 ∈ {Uploaded, Processed, Archived} → 第一个 Uploaded 对象。
-    async fn primary_object(
+    /// 同 [`Self::download_url`],内容已经用 [`Self::open_content`] 取好。`Ok(None)` → 回退 [`Self::download_opened`]。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::preview_url_opened`];元数据没读出来(见 [`OpenedContent::metadata`])→ `Internal`。
+    pub async fn download_url_opened(
         &self,
-        scope: ContentScope,
-        content_id: Uuid,
-    ) -> Result<Object, ContentError> {
-        let content = self.contents.get(scope, content_id).await?;
-        content.status.check_downloadable()?;
-        let objects = self.objects.list_by_content(scope, content_id).await?;
-        objects
-            .into_iter()
-            .find(|object| object.status == ObjectStatus::Uploaded)
-            .ok_or(ContentError::NotFound)
+        opened: &OpenedContent,
+    ) -> Result<Option<String>, ContentError> {
+        let target = opened.primary_object()?;
+        let file_name = opened
+            .metadata()?
+            .and_then(|metadata| metadata.file_name.as_deref())
+            .or(target.file_name.as_deref());
+        self.store.download_url(&target.object_key, file_name).await
     }
 
     /// 设置内容元数据(全量替换,upsert)。
