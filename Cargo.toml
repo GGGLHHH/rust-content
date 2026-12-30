@@ -3,7 +3,7 @@
 # 迁移表见 migrations/。镜像 rust-idm 的骨架:trait 端口 + 内存/PG 实现 + builder 服务 + 自有领域错误。
 [package]
 name = "content"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 # MSRV:由依赖决定 —— sqlx 0.9 / sea-query-sqlx 0.9 声明的 rust-version 就是 1.94,再低 cargo 直接拒绝解析。
 # CI 的 msrv job 读这一行,用 `cargo +<它> check --lib --all-features --locked` 守(注释别写在这一行行尾)。
