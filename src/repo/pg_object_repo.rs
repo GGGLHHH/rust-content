@@ -219,7 +219,7 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         row.ok_or(ContentError::NotFound)?.into_entity()
     }
 
@@ -242,7 +242,7 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_all(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         rows.into_iter().map(ObjectRecord::into_entity).collect()
     }
 
@@ -268,7 +268,7 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         row.ok_or(ContentError::NotFound)?.into_entity()
     }
 
@@ -414,7 +414,7 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         Ok(row.ok_or(ContentError::NotFound)?.into_entity())
     }
 }

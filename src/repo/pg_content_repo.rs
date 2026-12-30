@@ -207,7 +207,7 @@ impl ContentRepo for PgContentRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         row.ok_or(ContentError::NotFound)?.into_entity()
     }
 
@@ -233,7 +233,7 @@ impl ContentRepo for PgContentRepo {
             .fetch_all(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         rows.into_iter().map(ContentRecord::into_entity).collect()
     }
 
@@ -346,7 +346,7 @@ impl ContentRepo for PgContentRepo {
             .fetch_all(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         rows.into_iter().map(ContentRecord::into_entity).collect()
     }
 
@@ -443,7 +443,7 @@ impl ContentRepo for PgContentRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         Ok(row.ok_or(ContentError::NotFound)?.into_entity())
     }
 
@@ -471,7 +471,7 @@ impl ContentRepo for PgContentRepo {
             .fetch_all(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         Ok(rows
             .into_iter()
             .map(ContentMetadataRecord::into_entity)

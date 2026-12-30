@@ -3,7 +3,7 @@
 //! **作用域(多租户)**:每个仓储方法都是一个事务 —— [`scoped_tx`] 开事务、**随 `begin` 一起**用事务级
 //! `set_config(..., true)` 设上下文(租户:`app.tenant_id`;个人:`app.personal_scope = 'on'`;另一个变量同时清成 `''`),
 //! 然后业务 SQL **同时**带作用域条件(`tenant_id = $1` / `tenant_id IS NULL`,走索引、也是内存实现的同一语义),
-//! 最后 commit。表上的 RLS(迁移 0003,ENABLE + FORCE)是第二道防线:忘了带条件也串不了租户。
+//! 写方法最后 commit,读方法读完直接丢弃事务([`finish_read`])。表上的 RLS(迁移 0003,ENABLE + FORCE)是第二道防线:忘了带条件也串不了租户。
 //! 不在借出连接时设会话级变量(以后加 PgBouncer 也不会串租户)。
 //!
 //! **时间戳**:同一条语句还设事务级 `app.explicit_updated_at = 'on'`。仓储的写都显式带 `updated_at`
@@ -65,6 +65,18 @@ pub async fn scoped_tx(
     pool.begin_with(AssertSqlSafe(begin))
         .await
         .map_err(internal)
+}
+
+/// 只读事务收尾:**直接丢弃,不等 COMMIT 那次往返**。
+///
+/// 丢弃时 sqlx 只把 `ROLLBACK` 排进这条连接的发送缓冲;连接归还前池子本来就要 ping 一次,`ROLLBACK` 跟着那次 ping
+/// 一起发出,收到服务端应答之后连接才回池。所以调用方少等一次往返,而下一个借到这条连接的人看到的仍是干净的会话 ——
+/// `set_config(..., true)` 设的变量随回滚失效(契约 `connection_returns_clean_after_every_method` 守着)。
+///
+/// 只给**没有写**的事务用:只读事务回滚和提交对数据没有区别,写事务必须 `commit`。
+/// `pg_stat_database.xact_rollback` 会因此随读请求上涨,别拿它当错误率看。
+pub(super) fn finish_read(transaction: Transaction<'static, Postgres>) {
+    drop(transaction);
 }
 
 /// SQL 里的作用域条件(和 RLS 同义,显式写出来走 `(tenant_id, …)` 索引)。
