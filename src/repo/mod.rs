@@ -30,6 +30,7 @@ mod in_memory_object_repo;
 mod object_repo;
 mod pg_content_repo;
 mod pg_object_repo;
+mod pg_rows;
 mod pg_support;
 mod pg_tables;
 mod scoped_metadata;
