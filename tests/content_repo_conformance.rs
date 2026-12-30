@@ -5,6 +5,8 @@
 //! 列表只回当前租户、个人内容与租户内容互不可见、nil 租户被拒、新对象 key 带作用域前缀。
 //! "内存绿不保证 PG 绿"的漂移,全靠这套契约抓。
 //!
+//! 服务层各条流程(上传 / 两步上传 / 读取 / 编辑)的对外结果另放在 `content_repo_conformance/service_flow.rs`,同样两边各跑一遍。
+//!
 //! 时间戳由调用方传入、仓储按传入值落库:`timestamps_follow_input_contract` 用截到微秒(PG timestamptz 精度)的
 //! 固定时刻断言读回的绝对值;其余契约传 `now()`,只断言顺序 / 相对 / 可见性。
 //! 内存入口:默认 `cargo test` 就跑(零 DB)。PG 入口:`just test-pg`(需 DATABASE_URL 连 content role + 跑着的 pg)。
@@ -21,6 +23,9 @@ use content::{
 use time::OffsetDateTime;
 use time::macros::datetime;
 use uuid::Uuid;
+
+#[path = "content_repo_conformance/service_flow.rs"]
+mod service_flow;
 
 /// 随机租户作用域(非 nil,构造必过)。
 fn tenant() -> ContentScope {
@@ -965,6 +970,9 @@ mod memory {
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::*;
+    use std::future::{self, Future};
+    use std::pin::pin;
+    use std::task::Poll;
     use std::time::{Duration, Instant};
 
     use content::{PgContentRepo, PgObjectRepo};
@@ -982,9 +990,9 @@ mod pg {
     const RT_ROLE: &str = "content_rt";
 
     /// 两个连接池:`owner` = 跑迁移、拥有表的连接账号;`rt` = 每条连接 SET ROLE content_rt。
-    struct Pools {
-        owner: PgPool,
-        rt: PgPool,
+    pub(super) struct Pools {
+        pub(super) owner: PgPool,
+        pub(super) rt: PgPool,
     }
 
     /// 连临时库(连接账号 = owner)并建 content schema(不跑迁移)。
@@ -1046,7 +1054,7 @@ mod pg {
     }
 
     /// #[sqlx::test] 的干净临时库:建 schema + 跑全部迁移 + 开 owner / 运行时两个池。
-    async fn bootstrap(opts: PgPoolOptions, conn: PgConnectOptions) -> Pools {
+    pub(super) async fn bootstrap(opts: PgPoolOptions, conn: PgConnectOptions) -> Pools {
         let owner = owner_pool(opts, conn.clone()).await;
         CONTENT_MIGRATOR.run(&owner).await.expect("跑 content 迁移");
         let rt = runtime_pool(&owner, conn).await;
@@ -1061,7 +1069,7 @@ mod pg {
     }
 
     /// 在 `tx` 里设事务级租户上下文(直接 SQL 用例用)。
-    async fn set_tenant(tx: &mut PgConnection, tenant: Uuid) {
+    pub(super) async fn set_tenant(tx: &mut PgConnection, tenant: Uuid) {
         sqlx::query("select set_config('app.tenant_id', $1, true)")
             .bind(tenant.to_string())
             .execute(tx)
@@ -1432,6 +1440,136 @@ mod pg {
         assert_eq!(listed, vec![ca]);
         assert!(is_not_found(ca_repo.get(a, cp).await));
         assert!(is_not_found(ca_repo.get(ContentScope::Personal, cb).await));
+    }
+
+    /// 断言池里那条(唯一的)连接是干净的:三个事务级变量都没残留、不停在事务里、不设作用域就一行也看不到。
+    async fn assert_clean(pool: &PgPool, owner: &PgPool, after: &str) {
+        let mut connection = pool.acquire().await.unwrap();
+        let (pid, tenant, personal, explicit, visible): (i32, String, String, String, i64) =
+            sqlx::query_as(
+                "select pg_backend_pid(),
+                        coalesce(current_setting('app.tenant_id', true), ''),
+                        coalesce(current_setting('app.personal_scope', true), ''),
+                        coalesce(current_setting('app.explicit_updated_at', true), ''),
+                        (select count(*) from content)",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            (tenant.as_str(), personal.as_str(), explicit.as_str()),
+            ("", "", ""),
+            "{after}: 连接上残留了事务级变量"
+        );
+        assert_eq!(visible, 0, "{after}: 不设作用域不该看得到行");
+        // 从另一条连接看它:刚跑完的那条语句已经结束,且没有开着的事务
+        let state: String = sqlx::query_scalar("select state from pg_stat_activity where pid = $1")
+            .bind(pid)
+            .fetch_one(owner)
+            .await
+            .unwrap();
+        assert_eq!(state, "idle", "{after}: 连接不该停在事务里");
+    }
+
+    /// 每个仓储方法跑完(成功、查不到、被库拒绝),连接还回池里都是干净的。
+    ///
+    /// 读方法不等 COMMIT,读完直接丢弃事务(`pg_support::finish_read`):ROLLBACK 排在这条连接的发送缓冲里,随归还时
+    /// 那次 ping 一起发出,收到应答连接才回池 —— 所以下一个借到它的人看到的一定是干净的会话。
+    /// 池里只有一条连接,借到的必是刚用过的那条。
+    #[sqlx::test(migrations = false)]
+    async fn connection_returns_clean_after_every_method(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        let p = bootstrap(opts, conn.clone()).await;
+        let pool = residual_pool(conn, String::new()).await;
+        let c = PgContentRepo::new(pool.clone());
+        let o = PgObjectRepo::new(pool.clone());
+        macro_rules! clean_after {
+            ($($call:expr),+ $(,)?) => {
+                $(
+                    let _ = $call.await;
+                    assert_clean(&pool, &p.owner, stringify!($call)).await;
+                )+
+            };
+        }
+        for scope in [tenant(), ContentScope::Personal] {
+            let owner = Uuid::now_v7();
+            let Seeded {
+                content_id,
+                object_id,
+                object_key,
+            } = seed_one(&c, &o, scope, owner).await;
+            let missing = Uuid::now_v7();
+            let fields = Content::new(content_id, scope, new_content(owner, "renamed"));
+            clean_after!(
+                c.get(scope, content_id),
+                c.get(scope, missing),
+                c.get_many(scope, &[content_id, missing]),
+                c.list(scope, owner),
+                c.list(scope, missing),
+                c.get_metadata(scope, content_id),
+                c.get_metadata(scope, missing),
+                c.get_metadata_many(scope, &[content_id, missing]),
+                o.get(scope, object_id),
+                o.get(scope, missing),
+                o.list_by_content(scope, content_id),
+                o.get_by_location(scope, &location(&object_key)),
+                o.get_by_location(scope, &location("nowhere")),
+                o.get_metadata(scope, object_id),
+                o.get_metadata(scope, missing),
+            );
+            clean_after!(
+                c.create(scope, new_content(owner, "another"), None),
+                c.create(scope, new_content(owner, "rejected\0"), None),
+                c.update(scope, &fields, now(), None),
+                c.set_status(scope, content_id, ContentStatus::Uploaded, now(), None),
+                c.set_metadata(scope, content_metadata(content_id, 1)),
+                c.set_metadata(scope, content_metadata(missing, 1)),
+                o.create(scope, new_object(content_id, "clean/new"), None),
+                o.create(scope, new_object(content_id, &object_key), None),
+                o.create(scope, new_object(missing, "clean/orphan"), None),
+                o.set_status(scope, object_id, ObjectStatus::Uploaded, now(), None),
+                o.set_metadata(scope, object_metadata(object_id, 1)),
+                o.set_metadata(scope, object_metadata(missing, 1)),
+                o.soft_delete(scope, object_id, now(), None),
+                c.soft_delete(scope, content_id, now(), None),
+                c.soft_delete(scope, content_id, now(), None),
+            );
+        }
+    }
+
+    /// 只让 `future` 推进 `polls` 次就丢掉它(模拟请求在某个等待点被取消)。
+    async fn cancel_after<T>(future: impl Future<Output = T>, polls: usize) {
+        let mut future = pin!(future);
+        let mut left = polls;
+        future::poll_fn(|context| {
+            if left == 0 {
+                return Poll::Ready(());
+            }
+            left -= 1;
+            future.as_mut().poll(context).map(drop)
+        })
+        .await;
+    }
+
+    /// 读到一半被取消(客户端断开、请求超时)同样不残留:挨个等待点掐断,每次都看连接干不干净。
+    #[sqlx::test(migrations = false)]
+    async fn cancelled_read_leaves_connection_clean(opts: PgPoolOptions, conn: PgConnectOptions) {
+        let p = bootstrap(opts, conn.clone()).await;
+        let pool = residual_pool(conn, String::new()).await;
+        let c = PgContentRepo::new(pool.clone());
+        let o = PgObjectRepo::new(pool.clone());
+        for scope in [tenant(), ContentScope::Personal] {
+            let owner = Uuid::now_v7();
+            let seeded = seed_one(&c, &o, scope, owner).await;
+            for polls in 0..8 {
+                cancel_after(c.get(scope, seeded.content_id), polls).await;
+                assert_clean(&pool, &p.owner, &format!("get 推进 {polls} 次后取消")).await;
+                cancel_after(o.list_by_content(scope, seeded.content_id), polls).await;
+                assert_clean(&pool, &p.owner, &format!("列对象推进 {polls} 次后取消")).await;
+            }
+        }
     }
 
     /// 建对象的父行检查与并发软删的竞态:软删事务已改 deleted_at、未提交时并发 `objects.create`,
