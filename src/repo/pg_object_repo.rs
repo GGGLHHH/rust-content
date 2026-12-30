@@ -1,7 +1,7 @@
 //! 对象仓储的 Postgres 实现 —— sea-query 构建 + sqlx 执行(app 注入的 pool,search_path=content)。
 //! 每个方法一个事务、先设作用域上下文再查,见 [`pg_support`](super::pg_support)。
 //! 镜像 idm 的 sea-query 习语:RETURNING 取建后实体、`ON CONFLICT DO UPDATE` upsert 元数据、
-//! `IN (...)` 批量、`AND deleted_at IS NULL` 软删过滤。
+//! `= ANY($1)` 批量、`AND deleted_at IS NULL` 软删过滤。
 //! 时间戳一律显式写调用方传入的值(同 [`PgContentRepo`](super::PgContentRepo)),不靠 DB 默认值 / 触发器。
 //! 撞存活唯一索引 (storage_backend_name, object_key) → `Conflict`。
 

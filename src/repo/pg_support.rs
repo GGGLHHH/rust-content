@@ -11,8 +11,10 @@
 //! 否则显式值恰好等于旧值时(同一个 now 先建行再翻状态、固定时钟),触发器分不清「没改」和「改成同一个值」,
 //! 会把它换成 DB 的 `now()`。仓储之外的 SQL 不设这个开关,照旧由触发器维护。
 
+use sea_query::extension::postgres::PgFunc;
 use sea_query::{Expr, ExprTrait, IntoColumnRef};
 use sqlx::{AssertSqlSafe, Error, PgPool, Postgres, Transaction};
+use uuid::Uuid;
 
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
@@ -77,6 +79,14 @@ pub async fn scoped_tx(
 /// `pg_stat_database.xact_rollback` 会因此随读请求上涨,别拿它当错误率看。
 pub(super) fn finish_read(transaction: Transaction<'static, Postgres>) {
     drop(transaction);
+}
+
+/// `column = ANY($n)`:一组 id 作为**一个数组参数**绑定。
+///
+/// 不写 `IN ($1, $2, …)`:那样 SQL 文本随个数变,每种个数在每条连接上都要重新预编译(多一次往返),
+/// 还会把别的语句挤出 sqlx 每条连接 100 条的语句缓存。
+pub(super) fn is_any_of<C: IntoColumnRef>(column: C, ids: &[Uuid]) -> Expr {
+    Expr::col(column).eq(PgFunc::any(ids.to_vec()))
 }
 
 /// SQL 里的作用域条件(和 RLS 同义,显式写出来走 `(tenant_id, …)` 索引)。
