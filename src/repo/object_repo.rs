@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use super::content_repo::ContentRepo;
 use super::stepwise;
+use super::upload::{NewUpload, UploadRows, UploadSettlement};
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
 use crate::object_status::ObjectStatus;
@@ -170,6 +171,37 @@ pub trait ObjectRepo: Send + Sync {
     ) -> Result<OpenedContent, ContentError> {
         stepwise::open_content_without_metadata(contents, self, scope, content_id).await
     }
+
+    /// **上传开账**:建内容行和它的占位对象行(都是 Created),`upload.metadata` 给了就一起写下内容元数据。
+    /// `contents` 同 [`open_content`](Self::open_content)。
+    ///
+    /// 等于依次调 `contents.create` → [`create`](Self::create) → `contents.set_metadata`:哪一步失败就停在哪一步,
+    /// **前面建好的行留下** —— 撞存活 key → `Conflict`,那条内容行已经在了。PG 实现成功时是一条语句。
+    async fn create_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        upload: NewUpload,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        stepwise::create_upload(contents, self, scope, upload, by).await
+    }
+
+    /// **上传销账**:对象行、内容行翻成 Uploaded,记下两份元数据,返回翻完的两行。
+    /// `contents` 同 [`open_content`](Self::open_content)。
+    ///
+    /// 等于依次翻对象、写对象元数据、写内容元数据、翻内容。**元数据写不进去不算失败**(只少那一份);
+    /// 对象 / 内容不存在、已软删、在别的作用域 → `NotFound`(先翻对象,所以内容不在时对象已经翻了)。
+    /// 重复销账没有副作用。PG 实现成功时是一条语句。
+    async fn settle_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        settlement: UploadSettlement,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        stepwise::settle_upload(contents, self, scope, settlement, by).await
+    }
 }
 
 /// 转发实现:让 `Arc<dyn ObjectRepo>` 能填 [`ContentService`](crate::ContentService) 的仓储类型参数
@@ -261,6 +293,28 @@ impl<T: ObjectRepo + ?Sized> ObjectRepo for Arc<T> {
             .open_content_without_metadata(contents, scope, content_id)
             .await
     }
+
+    async fn create_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        upload: NewUpload,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        (**self).create_upload(contents, scope, upload, by).await
+    }
+
+    async fn settle_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        settlement: UploadSettlement,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        (**self)
+            .settle_upload(contents, scope, settlement, by)
+            .await
+    }
 }
 
 /// 转发实现:同 `Arc<T>`,给独占所有权的 `Box<dyn ObjectRepo>` 用。
@@ -349,6 +403,28 @@ impl<T: ObjectRepo + ?Sized> ObjectRepo for Box<T> {
     ) -> Result<OpenedContent, ContentError> {
         (**self)
             .open_content_without_metadata(contents, scope, content_id)
+            .await
+    }
+
+    async fn create_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        upload: NewUpload,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        (**self).create_upload(contents, scope, upload, by).await
+    }
+
+    async fn settle_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        settlement: UploadSettlement,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        (**self)
+            .settle_upload(contents, scope, settlement, by)
             .await
     }
 }

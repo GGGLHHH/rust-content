@@ -51,40 +51,7 @@ impl ContentRepo for PgContentRepo {
         by: Option<&str>,
     ) -> Result<Content, ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
-        let id = Uuid::now_v7();
-        let (sql, values) = Query::insert()
-            .into_table(ContentTable::Table)
-            .columns([
-                ContentTable::Id,
-                ContentTable::TenantId,
-                ContentTable::OwnerId,
-                ContentTable::OwnerType,
-                ContentTable::Name,
-                ContentTable::Description,
-                ContentTable::DocumentType,
-                ContentTable::Status,
-                ContentTable::DerivationType,
-                ContentTable::CreatedBy,
-                ContentTable::CreatedAt,
-                ContentTable::UpdatedBy,
-                ContentTable::UpdatedAt,
-            ])
-            .values_panic([
-                id.into(),
-                scope.tenant_id().into(),
-                content.owner_id.into(),
-                content.owner_type.into(),
-                content.name.into(),
-                content.description.into(),
-                content.document_type.into(),
-                ContentStatus::Created.as_str().to_owned().into(),
-                content.derivation_type.into(),
-                by.map(str::to_owned).into(),
-                content.created_at.into(),
-                by.map(str::to_owned).into(),
-                content.created_at.into(),
-            ])
-            .returning(Query::returning().columns(pg_rows::content_columns()))
+        let (sql, values) = pg_rows::insert_content(Uuid::now_v7(), scope, content, by)
             .build_sqlx(PostgresQueryBuilder);
         let row: ContentRecord = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_one(&mut *tx)
@@ -181,14 +148,7 @@ impl ContentRepo for PgContentRepo {
         by: Option<&str>,
     ) -> Result<(), ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
-        let (sql, values) = Query::update()
-            .table(ContentTable::Table)
-            .value(ContentTable::Status, status.as_str().to_owned())
-            .value(ContentTable::UpdatedBy, by.map(str::to_owned))
-            .value(ContentTable::UpdatedAt, at)
-            .and_where(Expr::col(ContentTable::Id).eq(id))
-            .and_where(pg_support::scope_condition(ContentTable::TenantId, scope))
-            .and_where(Expr::col(ContentTable::DeletedAt).is_null())
+        let (sql, values) = pg_rows::update_content_status(scope, id, status, at, by)
             .build_sqlx(PostgresQueryBuilder);
         let result: PgQueryResult = sqlx::query_with(AssertSqlSafe(sql), values)
             .execute(&mut *tx)

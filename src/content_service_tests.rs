@@ -6,6 +6,7 @@ use std::mem;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use anyhow::anyhow;
 use async_trait::async_trait;
 use bytes::Bytes;
 use time::OffsetDateTime;
@@ -26,8 +27,8 @@ use crate::object_status::ObjectStatus;
 use crate::object_store::{ObjectStore, StoredObjectMetadata, UploadRequest};
 use crate::opened_content::OpenedContent;
 use crate::repo::{
-    ContentRepo, InMemoryContentRepo, InMemoryObjectRepo, NewContent, NewObject, ObjectLocation,
-    ObjectRepo,
+    ContentRepo, InMemoryContentRepo, InMemoryObjectRepo, NewContent, NewObject, NewUpload,
+    ObjectLocation, ObjectRepo, UploadRows, UploadSettlement,
 };
 use crate::types::{Content, ContentMetadata, Object, ObjectMetadata};
 
@@ -927,16 +928,25 @@ async fn object_soft_delete_uses_given_time() {
     assert_eq!((deleted.created_at, deleted.updated_at), (T1, T2));
 }
 
-/// 记下被调了哪些方法的仓储:钉住「一个用例调几次仓储」。PG 上每次调用就是一个事务,
-/// 谁在服务里多加一次查询,下面的用例就会红。
+/// 记下被调了哪些单表方法的仓储:钉住「一个用例查几次、写几次库」,谁在服务里多加一次查询,下面的用例就会红。
+/// 合并方法不覆盖 —— 走端口的默认实现(逐步写法),每一步都记得到。
 struct Recorded<R> {
     inner: R,
     calls: Arc<Mutex<Vec<&'static str>>>,
+    /// 写元数据一律失败。
+    rejects_metadata: bool,
 }
 
 impl<R> Recorded<R> {
     fn record(&self, call: &'static str) {
         self.calls.lock().expect("调用记录的锁不应中毒").push(call);
+    }
+
+    fn check_metadata(&self) -> Result<(), ContentError> {
+        if self.rejects_metadata {
+            return Err(ContentError::Internal(anyhow!("元数据写不进去")));
+        }
+        Ok(())
     }
 }
 
@@ -1008,6 +1018,7 @@ impl<R: ContentRepo> ContentRepo for Recorded<R> {
         metadata: ContentMetadata,
     ) -> Result<(), ContentError> {
         self.record("contents.set_metadata");
+        self.check_metadata()?;
         self.inner.set_metadata(scope, metadata).await
     }
     async fn get_metadata(
@@ -1028,7 +1039,6 @@ impl<R: ContentRepo> ContentRepo for Recorded<R> {
     }
 }
 
-/// 合并方法只记一笔,里面怎么拼交给 `inner`(它自己调自己,不再经过记录器);对内容仓储的调用照记。
 #[async_trait]
 impl<R: ObjectRepo> ObjectRepo for Recorded<R> {
     async fn create(
@@ -1087,6 +1097,7 @@ impl<R: ObjectRepo> ObjectRepo for Recorded<R> {
         metadata: ObjectMetadata,
     ) -> Result<(), ContentError> {
         self.record("objects.set_metadata");
+        self.check_metadata()?;
         self.inner.set_metadata(scope, metadata).await
     }
     async fn get_metadata(
@@ -1097,52 +1108,44 @@ impl<R: ObjectRepo> ObjectRepo for Recorded<R> {
         self.record("objects.get_metadata");
         self.inner.get_metadata(scope, object_id).await
     }
-    async fn open_content(
-        &self,
-        contents: &dyn ContentRepo,
-        scope: ContentScope,
-        content_id: Uuid,
-    ) -> Result<OpenedContent, ContentError> {
-        self.record("objects.open_content");
-        self.inner.open_content(contents, scope, content_id).await
-    }
-    async fn open_content_without_metadata(
-        &self,
-        contents: &dyn ContentRepo,
-        scope: ContentScope,
-        content_id: Uuid,
-    ) -> Result<OpenedContent, ContentError> {
-        self.record("objects.open_content_without_metadata");
-        self.inner
-            .open_content_without_metadata(contents, scope, content_id)
-            .await
-    }
 }
 
-/// 端口是 `Arc<dyn …>` 的服务 + 调用记录。顺带钉住 `Arc<T>` 的转发实现**也转发有默认实现的方法**:
-/// 漏了的话,默认实现会直接调逐个的方法,记录里就没有那一笔合并调用(PG 的合并语句也就用不上)。
+/// 仓储带记录的服务。
 struct RecordedService {
     service: DynService,
+    contents: Arc<dyn ContentRepo>,
+    objects: Arc<dyn ObjectRepo>,
+    store: Arc<UrlStore>,
     calls: Arc<Mutex<Vec<&'static str>>>,
 }
 
 impl RecordedService {
-    fn new() -> Self {
+    fn new(rejects_metadata: bool) -> Self {
         let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
         let contents: Arc<dyn ContentRepo> = Arc::new(Recorded {
             inner: InMemoryContentRepo::new(),
             calls: Arc::clone(&calls),
+            rejects_metadata,
         });
         let objects: Arc<dyn ObjectRepo> = Arc::new(Recorded {
             inner: InMemoryObjectRepo::new(),
             calls: Arc::clone(&calls),
+            rejects_metadata,
         });
-        let store: Arc<dyn ObjectStore> = Arc::new(UrlStore(InMemoryObjectStore::new()));
+        let store = Arc::new(UrlStore(InMemoryObjectStore::new()));
+        let dyn_store: Arc<dyn ObjectStore> = Arc::<UrlStore>::clone(&store);
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-        let service = ContentService::builder(contents, objects, store)
-            .clock(clock)
-            .build();
-        Self { service, calls }
+        let service =
+            ContentService::builder(Arc::clone(&contents), Arc::clone(&objects), dyn_store)
+                .clock(clock)
+                .build();
+        Self {
+            service,
+            contents,
+            objects,
+            store,
+            calls,
+        }
     }
 
     /// 取走到现在为止的调用记录。
@@ -1151,27 +1154,23 @@ impl RecordedService {
     }
 }
 
-/// 打开一条内容:合并方法本身 + 它的逐步写法对内容仓储的两次读(PG 实现没有后两笔)。
+/// 打开一条内容的三次读(PG 实现合成一条 SQL)。
 const OPEN: [&str; 3] = [
-    "objects.open_content",
     "contents.get",
+    "objects.list_by_content",
     "contents.get_metadata",
 ];
 
 /// 不带元数据地打开:少最后那次读。
-const OPEN_WITHOUT_METADATA: [&str; 2] = ["objects.open_content_without_metadata", "contents.get"];
+const OPEN_WITHOUT_METADATA: [&str; 2] = ["contents.get", "objects.list_by_content"];
 
 /// 读字节的几条路都只打开一次内容,用不到元数据的不读它;打开之后(`*_opened`)不再碰仓储。
 #[tokio::test]
 async fn reads_open_the_content_once() {
-    let recorded = RecordedService::new();
+    let recorded = RecordedService::new(false);
     let service = &recorded.service;
-    let id = service
-        .upload_content(SCOPE, upload_input(b"x"), None)
-        .await
-        .unwrap()
-        .content
-        .id;
+    let uploaded = service.upload_content(SCOPE, upload_input(b"x"), None);
+    let id = uploaded.await.unwrap().content.id;
     recorded.take_calls();
 
     service.preview_content(SCOPE, id).await.unwrap();
@@ -1191,13 +1190,14 @@ async fn reads_open_the_content_once() {
     service.download_opened(&opened).await.unwrap();
     service.preview_url_opened(&opened).await.unwrap();
     service.download_url_opened(&opened).await.unwrap();
+    service.confirm_opened(SCOPE, opened, None).await.unwrap();
     assert!(recorded.take_calls().is_empty(), "取好之后不再查库");
 }
 
 /// 不带元数据打开的内容:要用到元数据的签下载地址报 `Internal`(不会悄悄退回对象行上的原始文件名),别的照常。
 #[tokio::test]
 async fn opened_without_metadata_refuses_only_what_needs_it() {
-    let recorded = RecordedService::new();
+    let recorded = RecordedService::new(false);
     let service = &recorded.service;
     let uploaded = service.upload_content(SCOPE, upload_input(b"x"), None);
     let id = uploaded.await.unwrap().content.id;
@@ -1219,50 +1219,219 @@ async fn opened_without_metadata_refuses_only_what_needs_it() {
 /// 编辑类用例各调一次仓储,不先读一遍。
 #[tokio::test]
 async fn edits_call_the_repository_once() {
-    let recorded = RecordedService::new();
+    let recorded = RecordedService::new(false);
     let service = &recorded.service;
-    let content = service
-        .create_content(SCOPE, CreateContentInput::new(Uuid::now_v7()), None)
-        .await
-        .unwrap();
+    let input = CreateContentInput::new(Uuid::now_v7());
+    let id = service.create_content(SCOPE, input, None).await.unwrap().id;
     assert_eq!(recorded.take_calls(), ["contents.create"]);
+    let input = UpdateContentInput::default();
     service
-        .update_content(SCOPE, content.id, UpdateContentInput::default(), None)
+        .update_content(SCOPE, id, input, None)
         .await
         .unwrap();
     assert_eq!(recorded.take_calls(), ["contents.update"]);
-    service
-        .set_content_metadata(SCOPE, SetContentMetadataInput::new(content.id))
-        .await
-        .unwrap();
+    let input = SetContentMetadataInput::new(id);
+    service.set_content_metadata(SCOPE, input).await.unwrap();
     assert_eq!(recorded.take_calls(), ["contents.set_metadata"]);
-    service
-        .delete_content(SCOPE, content.id, None)
-        .await
-        .unwrap();
+    service.delete_content(SCOPE, id, None).await.unwrap();
     assert_eq!(recorded.take_calls(), ["contents.soft_delete"]);
 }
 
-/// `Box<T>` 的转发实现同样转发合并方法。
+/// 上传 = 开账一次 + 销账一次,服务不在中间另外查库。PG 实现里开账、销账各是一条语句;
+/// 这里看到的是逐步写法的每一步,也就是合并语句要等价于的那个顺序。
 #[tokio::test]
-async fn boxed_object_repo_forwards_merged_methods() {
-    let calls: Arc<Mutex<Vec<&'static str>>> = Arc::default();
-    let objects: Box<dyn ObjectRepo> = Box::new(Recorded {
-        inner: InMemoryObjectRepo::new(),
-        calls: Arc::clone(&calls),
-    });
-    let contents = InMemoryContentRepo::new();
-    let missing = Uuid::now_v7();
-    let opened = objects.open_content(&contents, SCOPE, missing).await;
-    assert!(matches!(opened, Err(ContentError::NotFound)));
-    let opened = objects.open_content_without_metadata(&contents, SCOPE, missing);
-    assert!(matches!(opened.await, Err(ContentError::NotFound)));
-    let calls = calls.lock().expect("调用记录的锁不应中毒");
+async fn uploads_register_once_and_settle_once() {
+    const SETTLE: [&str; 4] = [
+        "objects.set_status",
+        "objects.set_metadata",
+        "contents.set_metadata",
+        "contents.set_status",
+    ];
+    const READ_BACK: [&str; 2] = ["contents.get", "objects.get"];
+    let recorded = RecordedService::new(false);
+    let service = &recorded.service;
+    service
+        .upload_content(SCOPE, upload_input(b"x"), None)
+        .await
+        .unwrap();
+    let register = ["contents.create", "objects.create"];
     assert_eq!(
-        *calls,
-        [
-            "objects.open_content",
-            "objects.open_content_without_metadata"
-        ]
+        recorded.take_calls(),
+        [&register[..], &SETTLE, &READ_BACK].concat()
     );
+
+    let prepared = service
+        .prepare_upload(SCOPE, prepare_input(), None)
+        .await
+        .unwrap();
+    let register = ["contents.create", "objects.create", "contents.set_metadata"];
+    assert_eq!(recorded.take_calls(), register);
+
+    put_bytes(&recorded.store.0, &prepared.object.object_key, b"x").await;
+    let confirmed = service.confirm_upload(SCOPE, prepared.content.id, None);
+    assert_eq!(confirmed.await.unwrap().status, ContentStatus::Uploaded);
+    let settle = [
+        "objects.set_status",
+        "objects.set_metadata",
+        "contents.get_metadata", // 只补大小:先读出开账时写的那份
+        "contents.set_metadata",
+        "contents.set_status",
+    ];
+    assert_eq!(
+        recorded.take_calls(),
+        [&OPEN_WITHOUT_METADATA[..], &settle, &READ_BACK].concat()
+    );
+}
+
+/// 销账时元数据写不进去不致命:两行照样翻成 uploaded,只是没有元数据。开账时声明的元数据写不进去是致命的。
+#[tokio::test]
+async fn rejected_metadata_does_not_fail_settling() {
+    let recorded = RecordedService::new(true);
+    let service = &recorded.service;
+    let outcome = service
+        .upload_content(SCOPE, upload_input(b"x"), None)
+        .await
+        .expect("元数据写失败不致命");
+    assert_eq!(outcome.content.status, ContentStatus::Uploaded);
+    assert_eq!(outcome.object.status, ObjectStatus::Uploaded);
+    let metadata = recorded.contents.get_metadata(SCOPE, outcome.content.id);
+    assert!(matches!(metadata.await, Err(ContentError::NotFound)));
+    let metadata = recorded.objects.get_metadata(SCOPE, outcome.object.id);
+    assert!(matches!(metadata.await, Err(ContentError::NotFound)));
+
+    let prepared = service.prepare_upload(SCOPE, prepare_input(), None).await;
+    assert!(matches!(prepared, Err(ContentError::Internal(_))));
+}
+
+/// 只实现了合并方法的对象仓储(单表方法一碰就 panic)。
+struct MergedOnly;
+
+/// [`MergedOnly`] 的合并方法各报一个认得出来的错。
+fn merged(method: &str) -> ContentError {
+    ContentError::InvalidState(method.to_owned())
+}
+
+#[async_trait]
+impl ObjectRepo for MergedOnly {
+    async fn create(
+        &self,
+        _: ContentScope,
+        _: NewObject,
+        _: Option<&str>,
+    ) -> Result<Object, ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn get(&self, _: ContentScope, _: Uuid) -> Result<Object, ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn list_by_content(&self, _: ContentScope, _: Uuid) -> Result<Vec<Object>, ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn get_by_location(
+        &self,
+        _: ContentScope,
+        _: &ObjectLocation,
+    ) -> Result<Object, ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn set_status(
+        &self,
+        _: ContentScope,
+        _: Uuid,
+        _: ObjectStatus,
+        _: OffsetDateTime,
+        _: Option<&str>,
+    ) -> Result<(), ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn soft_delete(
+        &self,
+        _: ContentScope,
+        _: Uuid,
+        _: OffsetDateTime,
+        _: Option<&str>,
+    ) -> Result<(), ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn set_metadata(&self, _: ContentScope, _: ObjectMetadata) -> Result<(), ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn get_metadata(&self, _: ContentScope, _: Uuid) -> Result<ObjectMetadata, ContentError> {
+        unreachable!("合并方法没有转发")
+    }
+    async fn open_content(
+        &self,
+        _: &dyn ContentRepo,
+        _: ContentScope,
+        _: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        Err(merged("open_content"))
+    }
+    async fn open_content_without_metadata(
+        &self,
+        _: &dyn ContentRepo,
+        _: ContentScope,
+        _: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        Err(merged("open_content_without_metadata"))
+    }
+    async fn create_upload(
+        &self,
+        _: &dyn ContentRepo,
+        _: ContentScope,
+        _: NewUpload,
+        _: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        Err(merged("create_upload"))
+    }
+    async fn settle_upload(
+        &self,
+        _: &dyn ContentRepo,
+        _: ContentScope,
+        _: UploadSettlement,
+        _: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        Err(merged("settle_upload"))
+    }
+}
+
+/// `Arc<T>` / `Box<T>` 的转发实现**也转发有默认实现的合并方法**:漏了会退回默认的逐步写法,PG 的合并语句就白写了。
+#[tokio::test]
+async fn merged_methods_are_forwarded_through_arc_and_box() {
+    async fn assert_forwarded(objects: &impl ObjectRepo) {
+        let contents = InMemoryContentRepo::new();
+        let (id, now) = (Uuid::now_v7(), OffsetDateTime::UNIX_EPOCH);
+        // 内容行真的在:漏转发时默认实现才会走到会 panic 的单表方法,而不是先报 NotFound
+        let new_content = NewContent::new(id, now);
+        let content = contents
+            .create(SCOPE, new_content.clone(), None)
+            .await
+            .unwrap();
+        let opened = objects.open_content(&contents, SCOPE, content.id).await;
+        assert_eq!(state_of(opened), "open_content");
+        let opened = objects
+            .open_content_without_metadata(&contents, SCOPE, content.id)
+            .await;
+        assert_eq!(state_of(opened), "open_content_without_metadata");
+        let upload = NewUpload::new(new_content, "memory".to_owned());
+        let created = objects.create_upload(&contents, SCOPE, upload, None).await;
+        assert_eq!(state_of(created), "create_upload");
+        let metadata = ObjectMetadata::new(id, now);
+        let settlement = UploadSettlement::new(content.id, metadata, now);
+        let settled = objects
+            .settle_upload(&contents, SCOPE, settlement, None)
+            .await;
+        assert_eq!(state_of(settled), "settle_upload");
+    }
+    fn state_of<T>(result: Result<T, ContentError>) -> String {
+        match result {
+            Err(ContentError::InvalidState(method)) => method,
+            Err(error) => panic!("应由 MergedOnly 自己的实现回答,实际 {error:?}"),
+            Ok(_) => panic!("应由 MergedOnly 自己的实现回答"),
+        }
+    }
+    let shared: Arc<dyn ObjectRepo> = Arc::new(MergedOnly);
+    assert_forwarded(&shared).await;
+    let boxed: Box<dyn ObjectRepo> = Box::new(MergedOnly);
+    assert_forwarded(&boxed).await;
 }

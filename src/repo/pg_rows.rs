@@ -1,16 +1,23 @@
 //! 两个 PG 仓储共用的行:查询行结构体(`*Record`)、列清单,以及建 / 写这些行的语句。
 //! 单表方法和跨表的合并语句用同一份定义,列加了减了只改这里。
 
-use sea_query::{Expr, InsertStatement, OnConflict, Query, SelectStatement};
+use sea_query::{
+    Expr, ExprTrait, InsertStatement, OnConflict, Query, SelectStatement, UpdateStatement,
+};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
 use sqlx::{Error, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::content_repo::NewContent;
+use super::object_repo::NewObject;
+use super::pg_support;
 use super::pg_tables::{ContentMetadataTable, ContentTable, ObjectMetadataTable, ObjectTable};
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
+use crate::content_status::ContentStatus;
+use crate::object_status::ObjectStatus;
 use crate::types::{Content, ContentMetadata, Object, ObjectMetadata};
 
 /// content 表查询行(status 取 String,转实体时解析成枚举;deleted_at / 审计列不查)。
@@ -210,6 +217,132 @@ pub(super) fn object_columns() -> [ObjectTable; 11] {
         ObjectTable::CreatedAt,
         ObjectTable::UpdatedAt,
     ]
+}
+
+/// 建一行内容(status=Created),RETURNING 公共列。
+pub(super) fn insert_content(
+    id: Uuid,
+    scope: ContentScope,
+    content: NewContent,
+    by: Option<&str>,
+) -> InsertStatement {
+    Query::insert()
+        .into_table(ContentTable::Table)
+        .columns([
+            ContentTable::Id,
+            ContentTable::TenantId,
+            ContentTable::OwnerId,
+            ContentTable::OwnerType,
+            ContentTable::Name,
+            ContentTable::Description,
+            ContentTable::DocumentType,
+            ContentTable::Status,
+            ContentTable::DerivationType,
+            ContentTable::CreatedBy,
+            ContentTable::CreatedAt,
+            ContentTable::UpdatedBy,
+            ContentTable::UpdatedAt,
+        ])
+        .values_panic([
+            id.into(),
+            scope.tenant_id().into(),
+            content.owner_id.into(),
+            content.owner_type.into(),
+            content.name.into(),
+            content.description.into(),
+            content.document_type.into(),
+            ContentStatus::Created.as_str().to_owned().into(),
+            content.derivation_type.into(),
+            by.map(str::to_owned).into(),
+            content.created_at.into(),
+            by.map(str::to_owned).into(),
+            content.created_at.into(),
+        ])
+        .returning(Query::returning().columns(content_columns()))
+        .to_owned()
+}
+
+/// 建一行对象(version=1,status=Created),RETURNING 公共列。
+pub(super) fn insert_object(
+    id: Uuid,
+    scope: ContentScope,
+    object: NewObject,
+    by: Option<&str>,
+) -> InsertStatement {
+    Query::insert()
+        .into_table(ObjectTable::Table)
+        .columns([
+            ObjectTable::Id,
+            ObjectTable::TenantId,
+            ObjectTable::ContentId,
+            ObjectTable::StorageBackendName,
+            ObjectTable::StorageClass,
+            ObjectTable::ObjectKey,
+            ObjectTable::FileName,
+            ObjectTable::Version,
+            ObjectTable::ObjectType,
+            ObjectTable::Status,
+            ObjectTable::CreatedBy,
+            ObjectTable::CreatedAt,
+            ObjectTable::UpdatedBy,
+            ObjectTable::UpdatedAt,
+        ])
+        .values_panic([
+            id.into(),
+            scope.tenant_id().into(),
+            object.content_id.into(),
+            object.storage_backend_name.into(),
+            object.storage_class.into(),
+            object.object_key.into(),
+            object.file_name.into(),
+            1i32.into(),
+            object.object_type.into(),
+            ObjectStatus::Created.as_str().to_owned().into(),
+            by.map(str::to_owned).into(),
+            object.created_at.into(),
+            by.map(str::to_owned).into(),
+            object.created_at.into(),
+        ])
+        .returning(Query::returning().columns(object_columns()))
+        .to_owned()
+}
+
+/// 给本作用域的一条存活内容置状态。
+pub(super) fn update_content_status(
+    scope: ContentScope,
+    id: Uuid,
+    status: ContentStatus,
+    at: OffsetDateTime,
+    by: Option<&str>,
+) -> UpdateStatement {
+    Query::update()
+        .table(ContentTable::Table)
+        .value(ContentTable::Status, status.as_str().to_owned())
+        .value(ContentTable::UpdatedBy, by.map(str::to_owned))
+        .value(ContentTable::UpdatedAt, at)
+        .and_where(Expr::col(ContentTable::Id).eq(id))
+        .and_where(pg_support::scope_condition(ContentTable::TenantId, scope))
+        .and_where(Expr::col(ContentTable::DeletedAt).is_null())
+        .to_owned()
+}
+
+/// 给本作用域的一个存活对象置状态。
+pub(super) fn update_object_status(
+    scope: ContentScope,
+    id: Uuid,
+    status: ObjectStatus,
+    at: OffsetDateTime,
+    by: Option<&str>,
+) -> UpdateStatement {
+    Query::update()
+        .table(ObjectTable::Table)
+        .value(ObjectTable::Status, status.as_str().to_owned())
+        .value(ObjectTable::UpdatedBy, by.map(str::to_owned))
+        .value(ObjectTable::UpdatedAt, at)
+        .and_where(Expr::col(ObjectTable::Id).eq(id))
+        .and_where(pg_support::scope_condition(ObjectTable::TenantId, scope))
+        .and_where(Expr::col(ObjectTable::DeletedAt).is_null())
+        .to_owned()
 }
 
 /// upsert 一行内容元数据。**值来自参数,行来自 `parent`**(只写好 FROM / WHERE 的查询):父行查不到就一行都不写,

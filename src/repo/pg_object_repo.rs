@@ -18,7 +18,8 @@ use super::content_repo::ContentRepo;
 use super::object_repo::{NewObject, ObjectLocation, ObjectRepo};
 use super::pg_rows::ObjectRecord;
 use super::pg_tables::{ContentTable, ObjectMetadataTable, ObjectTable};
-use super::{pg_merged, pg_rows, pg_support};
+use super::upload::{NewUpload, UploadRows, UploadSettlement};
+use super::{pg_merged, pg_rows, pg_support, stepwise};
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
 use crate::object_status::ObjectStatus;
@@ -110,42 +111,7 @@ impl ObjectRepo for PgObjectRepo {
             .await
             .map_err(pg_support::internal)?;
         parent.ok_or(ContentError::NotFound)?;
-        let id = Uuid::now_v7();
-        let (sql, values) = Query::insert()
-            .into_table(ObjectTable::Table)
-            .columns([
-                ObjectTable::Id,
-                ObjectTable::TenantId,
-                ObjectTable::ContentId,
-                ObjectTable::StorageBackendName,
-                ObjectTable::StorageClass,
-                ObjectTable::ObjectKey,
-                ObjectTable::FileName,
-                ObjectTable::Version,
-                ObjectTable::ObjectType,
-                ObjectTable::Status,
-                ObjectTable::CreatedBy,
-                ObjectTable::CreatedAt,
-                ObjectTable::UpdatedBy,
-                ObjectTable::UpdatedAt,
-            ])
-            .values_panic([
-                id.into(),
-                scope.tenant_id().into(),
-                object.content_id.into(),
-                object.storage_backend_name.into(),
-                object.storage_class.into(),
-                object.object_key.into(),
-                object.file_name.into(),
-                1i32.into(),
-                object.object_type.into(),
-                ObjectStatus::Created.as_str().to_owned().into(),
-                by.map(str::to_owned).into(),
-                object.created_at.into(),
-                by.map(str::to_owned).into(),
-                object.created_at.into(),
-            ])
-            .returning(Query::returning().columns(pg_rows::object_columns()))
+        let (sql, values) = pg_rows::insert_object(Uuid::now_v7(), scope, object, by)
             .build_sqlx(PostgresQueryBuilder);
         let row: ObjectRecord = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_one(&mut *tx)
@@ -234,14 +200,7 @@ impl ObjectRepo for PgObjectRepo {
         by: Option<&str>,
     ) -> Result<(), ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
-        let (sql, values) = Query::update()
-            .table(ObjectTable::Table)
-            .value(ObjectTable::Status, status.as_str().to_owned())
-            .value(ObjectTable::UpdatedBy, by.map(str::to_owned))
-            .value(ObjectTable::UpdatedAt, at)
-            .and_where(Expr::col(ObjectTable::Id).eq(id))
-            .and_where(pg_support::scope_condition(ObjectTable::TenantId, scope))
-            .and_where(Expr::col(ObjectTable::DeletedAt).is_null())
+        let (sql, values) = pg_rows::update_object_status(scope, id, status, at, by)
             .build_sqlx(PostgresQueryBuilder);
         let result: PgQueryResult = sqlx::query_with(AssertSqlSafe(sql), values)
             .execute(&mut *tx)
@@ -352,5 +311,33 @@ impl ObjectRepo for PgObjectRepo {
         content_id: Uuid,
     ) -> Result<OpenedContent, ContentError> {
         pg_merged::open_content_without_metadata(&self.pool, scope, content_id).await
+    }
+
+    #[tracing::instrument(name = "pg.object.create_upload", skip_all)]
+    async fn create_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        upload: NewUpload,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        match pg_merged::create_upload(&self.pool, scope, upload.clone(), by).await? {
+            Some(rows) => Ok(rows),
+            None => stepwise::create_upload(contents, self, scope, upload, by).await,
+        }
+    }
+
+    #[tracing::instrument(name = "pg.object.settle_upload", skip_all)]
+    async fn settle_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        settlement: UploadSettlement,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        match pg_merged::settle_upload(&self.pool, scope, settlement.clone(), by).await? {
+            Some(rows) => Ok(rows),
+            None => stepwise::settle_upload(contents, self, scope, settlement, by).await,
+        }
     }
 }

@@ -50,8 +50,9 @@ pub use object_store::{ObjectStore, StoredObjectMetadata, UploadRequest};
 pub use opened_content::OpenedContent;
 pub use outcome::{PrepareOutcome, Preview, UploadOutcome};
 pub use repo::{
-    ContentRepo, InMemoryContentRepo, InMemoryObjectRepo, NewContent, NewObject, ObjectLocation,
-    ObjectRepo, PgContentRepo, PgObjectRepo,
+    ContentRepo, InMemoryContentRepo, InMemoryObjectRepo, NewContent, NewContentMetadata,
+    NewObject, NewUpload, ObjectLocation, ObjectRepo, PgContentRepo, PgObjectRepo, UploadRows,
+    UploadSettlement,
 };
 pub use types::{Content, ContentMetadata, Object, ObjectMetadata};
 

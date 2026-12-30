@@ -3,7 +3,7 @@
 //! **入参是领域结构(`input` 模块),已由 app 在 HTTP 边界校验完**;审计主体经 `by: Option<&str>` 传。
 //!
 //! **作用域**:每个公开方法第一个业务参数是 `scope: ContentScope`(租户 / 个人),原样下传仓储 ——
-//! 按 ID 取单条时别的作用域的内容一律 `NotFound`。新对象 key 也按作用域生成(见 [`object_key::mint`])。
+//! 按 ID 取单条时别的作用域的内容一律 `NotFound`。新对象 key 也按作用域生成(见 [`NewUpload::object_key_for`])。
 //!
 //! **端口是类型参数而不是 `Arc<dyn …>`**(指南「Generics versus `dyn Trait`」):服务独占它的端口
 //! (指南「Avoid `Rc` and `Arc`」)。下游要在运行时二选一实现时,用端口 trait 给 `Arc<T>` / `Box<T>`
@@ -31,7 +31,10 @@ use crate::object_status::ObjectStatus;
 use crate::object_store::{ObjectStore, UploadRequest};
 use crate::opened_content::OpenedContent;
 use crate::outcome::{PrepareOutcome, Preview, UploadOutcome};
-use crate::repo::{ContentRepo, NewContent, NewObject, ObjectRepo};
+use crate::repo::{
+    ContentRepo, NewContent, NewContentMetadata, NewUpload, ObjectRepo, UploadRows,
+    UploadSettlement,
+};
 use crate::types::{Content, ContentMetadata, Object, ObjectMetadata};
 
 /// 默认后端名(配合库内 `InMemoryObjectStore`)。
@@ -205,15 +208,13 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         self.contents.list(scope, owner_id).await
     }
 
-    /// 一次性上传(Go `UploadContent` 流):建 content + object 行 → 推字节 → 翻状态 → 同步元数据。
+    /// 一次性上传(Go `UploadContent` 流):开账(建 content + object 行)→ 推字节 → 销账(翻状态 + 记元数据)。
     ///
-    /// **顺序与容错(对齐 Go 版)**:行先于字节;步骤 5–7(取后端元数据 / 写 object_metadata /
-    /// 写 content_metadata)**非致命**(失败仅忽略,对象已是 Uploaded);步骤 4(object→Uploaded)与
-    /// 步骤 8(content→Uploaded)致命。
+    /// **顺序与容错(对齐 Go 版)**:行先于字节;读后端元数据、写两份元数据**非致命**(失败仅忽略,状态照翻);
+    /// 开账、推字节、翻两行的状态致命。
     ///
-    /// **一致性告知(有意接受,无跨 repo 事务,见 repo 模块文档)**:content 行与 object 行先于存储写建立;
-    /// 若步骤 3 的 `ObjectStore::upload` 在行已存在后失败,则留下**孤儿行**(无补偿删除);若步骤 3 成功而
-    /// 4/8 失败,则字节滞留。原子单元是单个 trait 方法,不在此跨两个仓储包一个 tx。
+    /// **一致性告知(有意接受,见 repo 模块文档)**:行在推字节之前就建好,推字节失败会留下**孤儿行**
+    /// (停在 Created,无补偿删除);推成功而销账失败,则字节滞留。
     ///
     /// # Errors
     ///
@@ -231,7 +232,7 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         }
         // 本用例的所有写共用一个 now(行、状态、元数据的时间戳一致)。
         let now = self.clock.now();
-        // 步骤 1:建 content 行(status=Created)。
+        // 步骤 1:开账 —— content 行 + object 行(默认后端、version=1),皆 Created;没给 key 就按作用域生成。
         let new_content = NewContent {
             owner_id: input.owner_id,
             owner_type: input.owner_type,
@@ -241,47 +242,32 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
             derivation_type: Some("original".to_owned()),
             created_at: now,
         };
-        let content = self.contents.create(scope, new_content, by).await?;
+        let mut upload = NewUpload::new(new_content, self.backend_name.clone());
+        upload.object_key = input.object_key;
+        upload.file_name = input.file_name.clone();
+        let UploadRows { content, object } = self
+            .objects
+            .create_upload(&self.contents, scope, upload, by)
+            .await?;
 
-        // 步骤 2:定 object_key(None → 按作用域生成,见 object_key::mint)+ 建 object 行(默认后端、version=1、Created)。
-        let object_key = match input.object_key {
-            Some(key) => key,
-            None => object_key::mint(scope, &content),
-        };
-        let new_object = NewObject {
-            content_id: content.id,
-            storage_backend_name: self.backend_name.clone(),
-            storage_class: None,
-            object_key: object_key.clone(),
-            file_name: input.file_name.clone(),
-            object_type: None,
-            created_at: now,
-        };
-        let object = self.objects.create(scope, new_object, by).await?;
-
-        // 步骤 3:推字节到后端。【孤儿行注意】行已建,此步失败则留孤儿(无补偿删除,有意接受)。
+        // 步骤 2:推字节到后端。【孤儿行注意】行已建,此步失败则留孤儿(无补偿删除,有意接受)。
         let byte_len = input.data.len() as i64;
         let request = UploadRequest {
-            object_key: object_key.clone(),
+            object_key: object.object_key.clone(),
             mime_type: input.mime_type.clone(),
             file_name: input.file_name.clone(),
         };
         self.store.upload(request, input.data).await?;
 
-        // 步骤 4(致命):object → Uploaded。
-        self.objects
-            .set_status(scope, object.id, ObjectStatus::Uploaded, now, by)
-            .await?;
-
-        // 步骤 5(非致命):读后端元数据(size/etag/content-type)。
-        let stored = self.store.metadata(&object_key).await.ok();
+        // 步骤 3(非致命):读后端元数据(size/etag/content-type)。
+        let stored = self.store.metadata(&object.object_key).await.ok();
         let size = stored.as_ref().map_or(byte_len, |stored| stored.size);
         let mime_type = stored
             .as_ref()
             .and_then(|stored| stored.content_type.clone())
             .or(input.mime_type);
 
-        // 步骤 6(非致命):写 object_metadata(失败仅忽略)。
+        // 步骤 4:销账 —— 两行翻 Uploaded(致命,原始内容终态)+ 两份元数据(非致命)。
         let object_metadata = ObjectMetadata {
             object_id: object.id,
             size_bytes: Some(size),
@@ -291,10 +277,8 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
             created_at: now,
             updated_at: now,
         };
-        let _ = self.objects.set_metadata(scope, object_metadata).await;
-
-        // 步骤 7(非致命):写 content_metadata(失败仅忽略)。
-        let content_metadata = ContentMetadata {
+        let mut settlement = UploadSettlement::new(content.id, object_metadata, now);
+        settlement.content_metadata = Some(ContentMetadata {
             content_id: content.id,
             tags: input.tags,
             file_size: Some(size),
@@ -305,17 +289,11 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
             metadata: input.custom_metadata.unwrap_or_else(empty_json_object),
             created_at: now,
             updated_at: now,
-        };
-        let _ = self.contents.set_metadata(scope, content_metadata).await;
-
-        // 步骤 8(致命):content → Uploaded(原始内容终态)。
-        self.contents
-            .set_status(scope, content.id, ContentStatus::Uploaded, now, by)
+        });
+        let UploadRows { content, object } = self
+            .objects
+            .settle_upload(&self.contents, scope, settlement, by)
             .await?;
-
-        // 回读最终态实体(status 已翻 Uploaded),组装结果。
-        let content = self.contents.get(scope, content.id).await?;
-        let object = self.objects.get(scope, object.id).await?;
         Ok(UploadOutcome { content, object })
     }
 
@@ -337,7 +315,8 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
             object_key::check(scope, input.owner_id, key)?;
         }
         let now = self.clock.now();
-        // 1) content 行(同一步上传步骤 1)。
+        // 1) 开账:content 行 + object 行(同一步上传步骤 1)+ 用户声明的元数据 —— prepare 时即写,不等销账就可查;
+        //    size/etag 留给 confirm 从后端补。
         let new_content = NewContent {
             owner_id: input.owner_id,
             owner_type: input.owner_type,
@@ -347,40 +326,23 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
             derivation_type: Some("original".to_owned()),
             created_at: now,
         };
-        let content = self.contents.create(scope, new_content, by).await?;
-        // 2) object 行(同步骤 2)。
-        let object_key = match input.object_key {
-            Some(key) => key,
-            None => object_key::mint(scope, &content),
-        };
-        let new_object = NewObject {
-            content_id: content.id,
-            storage_backend_name: self.backend_name.clone(),
-            storage_class: None,
-            object_key: object_key.clone(),
-            file_name: input.file_name.clone(),
-            object_type: None,
-            created_at: now,
-        };
-        let object = self.objects.create(scope, new_object, by).await?;
-        // 3) 用户声明的元数据 prepare 时即写(不等销账就可查);size/etag 留给 confirm 从后端补。
-        let content_metadata = ContentMetadata {
-            content_id: content.id,
+        let mut upload = NewUpload::new(new_content, self.backend_name.clone());
+        upload.object_key = input.object_key;
+        upload.file_name = input.file_name.clone();
+        upload.metadata = Some(NewContentMetadata {
             tags: input.tags,
-            file_size: None,
             file_name: input.file_name,
             mime_type: input.mime_type.clone(),
-            checksum: None,
-            checksum_algorithm: None,
             metadata: input.custom_metadata.unwrap_or_else(empty_json_object),
-            created_at: now,
-            updated_at: now,
-        };
-        self.contents.set_metadata(scope, content_metadata).await?;
-        // 4) 签凭证(None 透传 = 回退一步上传的信号)。
+        });
+        let UploadRows { content, object } = self
+            .objects
+            .create_upload(&self.contents, scope, upload, by)
+            .await?;
+        // 2) 签凭证(None 透传 = 回退一步上传的信号)。
         let upload_url = self
             .store
-            .upload_url(&object_key, input.mime_type.as_deref())
+            .upload_url(&object.object_key, input.mime_type.as_deref())
             .await?;
         Ok(PrepareOutcome {
             content,
@@ -442,11 +404,8 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
         let stored = self.store.metadata(&target.object_key).await.map_err(|_| {
             ContentError::NotReady("bytes not found in backend, upload first".to_owned())
         })?;
-        // 翻账(镜像一步上传步骤 4-8:object 致命 → 元数据非致命 → content 致命),共用一个 now。
+        // 销账(同一步上传步骤 4)。内容元数据只补 size:prepare 写的 tags/mime/file_name/自由 jsonb 保留。
         let now = self.clock.now();
-        self.objects
-            .set_status(scope, target.id, ObjectStatus::Uploaded, now, by)
-            .await?;
         let object_metadata = ObjectMetadata {
             object_id: target.id,
             size_bytes: Some(stored.size),
@@ -456,17 +415,12 @@ impl<C: ContentRepo, O: ObjectRepo, S: ObjectStore, K: Clock> ContentService<C, 
             created_at: now,
             updated_at: now,
         };
-        let _ = self.objects.set_metadata(scope, object_metadata).await;
-        // content_metadata 只补 size(prepare 写的 tags/mime/file_name/自由 jsonb 保留)。
-        if let Ok(mut metadata) = self.contents.get_metadata(scope, content_id).await {
-            metadata.file_size = Some(stored.size);
-            metadata.updated_at = now;
-            let _ = self.contents.set_metadata(scope, metadata).await;
-        }
-        self.contents
-            .set_status(scope, content_id, ContentStatus::Uploaded, now, by)
+        let settlement = UploadSettlement::new(content_id, object_metadata, now);
+        let settled = self
+            .objects
+            .settle_upload(&self.contents, scope, settlement, by)
             .await?;
-        self.contents.get(scope, content_id).await
+        Ok(settled.content)
     }
 
     /// **打开一条内容**:内容行、元数据、全部存活对象一次取齐(PG 上是一条 SQL),之后的判断和读字节都不用再查库。
