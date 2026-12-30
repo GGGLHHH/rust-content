@@ -1461,6 +1461,7 @@ mod memory {
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::*;
+    use std::collections::BTreeMap;
     use std::future::{self, Future};
     use std::pin::pin;
     use std::task::Poll;
@@ -2482,6 +2483,40 @@ mod pg {
             0,
             "事务结束后个人作用域不残留"
         );
+    }
+
+    /// 迁移 0005 只删那四个有等价替代的索引;回滚后全部索引的定义和删之前一字不差。
+    #[sqlx::test(migrations = false)]
+    async fn redundant_indexes_are_dropped_and_restored(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        /// content schema 里全部索引的 (名字, 定义)。
+        async fn indexes(owner: &PgPool) -> BTreeMap<String, String> {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "select indexname::text, indexdef from pg_indexes where schemaname = 'content'",
+            )
+            .fetch_all(owner)
+            .await
+            .unwrap();
+            rows.into_iter().collect()
+        }
+        let owner = owner_pool(opts, conn).await;
+        CONTENT_MIGRATOR.run_to(4, &owner).await.expect("跑到 0004");
+        let before = indexes(&owner).await;
+        CONTENT_MIGRATOR.run(&owner).await.expect("跑 0005");
+        let mut expected = before.clone();
+        for dropped in [
+            "content_alive_id_idx",
+            "object_content_alive_idx",
+            "content_metadata_tenant_idx",
+            "object_metadata_tenant_idx",
+        ] {
+            assert!(expected.remove(dropped).is_some(), "{dropped} 本来应在");
+        }
+        assert_eq!(indexes(&owner).await, expected);
+        CONTENT_MIGRATOR.undo(&owner, 4).await.expect("回滚 0005");
+        assert_eq!(indexes(&owner).await, before);
     }
 
     /// 迁移:旧库里所有 tenant_id(nil 或旧 API 收下的任意客户端值)全部归入默认租户(子表从 content 回填);
