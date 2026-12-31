@@ -30,18 +30,20 @@
 - **Postgres 隔离**:每个仓储方法一个事务,第一条语句 `select set_config('app.tenant_id', $1, true)`(个人内容设
   `app.personal_scope = 'on'`),SQL 里同时带租户条件;五张表都 ENABLE + FORCE RLS(迁移 `0003`),
   不设上下文时读不到也写不进。运行时账号要用**非 owner、NOBYPASSRLS** 的(owner 只跑迁移)。
+  读方法读完直接丢弃事务(不等 COMMIT 那次往返),所以 `pg_stat_database.xact_rollback` 会随读请求上涨,不是出错。
 - **迁移**:在 `migrations/`,拷进应用的 `migrations/content` 跑。`0002`(派生内容)只有表结构,Rust 侧没有对应类型,
   派生逻辑以后再做。`0003`(多租户)给子表加 `tenant_id`、把旧行的租户(nil 或旧接口收下的任意值)一律回填成默认租户、
   加非 nil CHECK、`(tenant_id, …)` 索引和 RLS 策略。`0004`(显式时间戳)改 `set_updated_at_utc()` 触发器函数:
-  显式写入的 `updated_at` 不再被 `now()` 覆盖(见 0.5.0 版本变更)。
-- **一致性(有意的取舍)**:`upload_content` 先建数据库行再推字节,没有跨仓储事务:存储上传失败可能留下孤儿行;
-  同步后端元数据的步骤失败不致命。见 `content_service.rs` / `repo/mod.rs`。
+  显式写入的 `updated_at` 不再被 `now()` 覆盖(见 0.5.0 版本变更)。`0005` 删掉 4 个有等价替代的索引(见 0.7.0 版本变更)。
+- **一致性(有意的取舍)**:`upload_content` = 开账(建内容行和对象行)→ 推字节 → 销账(翻状态、记元数据)。推字节不在任何事务里,
+  失败会留下停在 `created` 的孤儿行;元数据写不进去不致命。开账、销账在 PG 上各是一条语句(一个事务),
+  被库拒绝时退回逐步写。见 `content_service.rs` / `repo/mod.rs`。
 
 ## 怎么用
 
 ```toml
 [dependencies]
-content = { git = "https://github.com/GGGLHHH/rust-content", tag = "v0.6.0" }
+content = { git = "https://github.com/GGGLHHH/rust-content", tag = "v0.7.0" }
 ```
 
 > 发过版的按 tag 钉。要用 master 上还没发版的提交,按提交钉住:
@@ -83,7 +85,72 @@ let bytes = service.download_content(scope, out.content.id).await?;    // -> Byt
 `set_object_status`。第一个参数是 `scope: ContentScope`,其后是领域的 `*Input` 结构(写方法另带 `by: Option<&str>`
 做审计),返回领域数据;路由、鉴权(谁能用哪个租户 / 谁能改个人内容)、响应格式归消费方。
 
+**先判归属、再读字节的接口用 `open_content`**:一次取齐内容行、元数据、全部存活对象(`OpenedContent`,PG 上是一条 SQL),
+判完归属交给 `download_opened` / `preview_url_opened` / `download_url_opened` / `confirm_opened`,不再查库:
+
+```rust
+let opened = service.open_content(scope, id).await?;                  // 看不见 → NotFound
+if opened.content.owner_id != current_user { return Err(NotFound); }  // 归属由消费方判
+match service.preview_url_opened(&opened).await? {                    // 还没传完 → NotReady;没有可用对象 → NotFound
+    Some(url) => redirect(url),
+    None => bytes(service.download_opened(&opened).await?),           // 后端签不了地址:自己出字节
+}
+```
+
+用不到元数据的接口(列对象、`confirm_opened`、只取字节)改用 `open_content_without_metadata`:元数据里的自由表单可以很大,不读它就不受它拖累。
+要元数据时取 `opened.metadata()?`:没写过是 `None`;那一行解不出来(手工改库才会有)也是到这一步才报错,不影响前面几种用法。
+
 ## 版本变更
+
+### 0.7.0(少跑数据库往返:合并读、合并上传的写、删 4 个多余索引;对外行为不变)
+
+从 0.6.0 升上来**不用改代码**:原有公开方法的签名和行为都没变,只加了方法和类型。要做的只有一件:把
+`migrations/0005_drop_redundant_indexes.*` 拷进应用的 `migrations/content` 跑(不跑也能用,只是多维护 4 个索引)。
+
+每次调用等数据库的往返次数(经代理实测,语句已预编译):
+
+| 调用 | 0.6.0 | 0.7.0 |
+|---|---|---|
+| `get_content` / `get_content_metadata` / `get_objects` / `list_content` | 3 | 2 |
+| `download_content` / `preview_url` | 6 | 2 |
+| `preview_content` / `download_url` | 9 | 2 |
+| `update_content` / `set_content_metadata` | 6 / 7 | 3 |
+| `prepare_upload` | 11(3 次写事务) | 3(1 次) |
+| `upload_content` | 27(6 次写事务) | 6(2 次) |
+| `confirm_upload` | 26(4 次写事务) | 5(1 次) |
+
+新加的(都可选):
+
+- `ContentService::open_content` / `open_content_without_metadata` → `OpenedContent`,以及 `download_opened` / `preview_url_opened` /
+  `download_url_opened` / `confirm_opened`:先判归属再读字节的接口用它,整个请求只查一次库(用法见「服务方法」)。
+- `ObjectRepo` 加四个合并方法 `open_content`、`open_content_without_metadata`、`create_upload`、`settle_upload`(输入 / 结果类型
+  `NewUpload`、`NewContentMetadata`、`UploadSettlement`、`UploadRows`)。**都有默认实现**(依次调单表方法),自己实现仓储端口的不用动;
+  PG 实现各是一条语句。
+
+怎么做到的:
+
+- 只读事务读完直接丢弃,`ROLLBACK` 跟着连接归还时的 ping 一起发,不再等 COMMIT;归还后的连接上不留作用域(有契约测试)。
+- 批量读的 id 作为一个数组参数绑定(`= ANY($1)`),个数不同也是同一条预编译语句。
+- 更新内容、写元数据之前不再先读一遍;写元数据的「验父行」和 upsert 合成一条语句。
+- 上传的开账、销账各合成一条语句。它们只是快路径:被库拒绝(撞 key、某份元数据存不进去)就整条回滚、退回原来的逐步写法重做,
+  所以报什么错、留下哪些行都和以前一样 —— 元数据写不进去仍不影响上传成功,撞 key 时内容行仍然留下。退回时记一条 WARN(撞 key 不记)。
+- 迁移 `0005` 删 `content_alive_id_idx`、`object_content_alive_idx`、`content_metadata_tenant_idx`、`object_metadata_tenant_idx`:
+  每个都有代价相同的替代索引(主键或 `object_tenant_content_alive_idx`),每次上传少写 4 条索引项。
+  应用自己写的 SQL 有两种会失去索引:不带租户条件、直接按 `object.content_id` 查存活对象的(补上作用域条件);
+  只带租户条件、不带 id 查两张元数据表的(先把 `content_metadata_tenant_idx` / `object_metadata_tenant_idx` 建回来)。
+
+下游可能感知到的:
+
+- 监控里的 `pg.*` span:上传和读字节现在记在 `pg.object.open_content` / `open_content_without_metadata` / `create_upload` /
+  `settle_upload` 名下,原来那几个单表 span 的次数会明显变少。
+- 一步上传改成先读后端元数据、再翻对象状态(原来相反)。进程恰好死在这中间时,对象停在 `created` 而不是 `uploaded`;
+  两种都能用 `confirm_upload` 接着走完。
+- 自己实现仓储端口的:服务不再替 `update` / `set_metadata` 先查一遍,看不见的内容要由它们自己报 `NotFound`(端口文档一直这么要求);
+  传给 `update` 的 `Content` 只有 id 和四个可编辑字段有意义。没覆盖合并读的,对已经传完的内容再调 `confirm_upload`
+  会比以前多调一次 `list_by_content`。
+- 内容行的状态是本库不认识的值时(手工改库,或更新的版本写的),`set_content_metadata` 以前报 `InvalidStatus`,现在照写。
+- 对看不见的内容(不存在、已软删、别的作用域)调 `update_content` / `set_content_metadata`,传的值里又带 Postgres 存不下的 `\0` 时,
+  以前先查内容、报 `NotFound`;现在语句先被库拒绝,报 `Internal`(SQLSTATE 22021,自由表单里的是 22P05)。内容看得见时两版都报 `Internal`。
 
 ### 0.6.0(元数据类型不再实现 `sqlx::FromRow`;相对 0.5.x **破坏性**)
 

@@ -16,9 +16,12 @@
 //! nil 租户 → `InvalidInput`。内存实现没有 RLS,这个参数是它唯一的防线;PG 实现另有 RLS 兜底(见 `pg_support`)。
 //! `NewContent`/`NewObject` 是仓储输入(无 id:仓储生成 `Uuid::now_v7()`;时间戳取输入里的 `created_at`)。
 //!
-//! **没有跨 repo 事务**(transactions skill:原子单元=一个 trait 方法)。`upload_content`
-//! 把建 content 行、建 object 行、推字节、翻状态作为**各自独立**的调用编排(见 content_service.rs),不跨两个
-//! 仓储包一个 tx。中途失败的孤儿行风险是 Go 版已记录的行为,有意接受(见 content_service.rs 注释)。
+//! **跨两个仓储的操作**(打开一条内容、上传开账、上传销账)是 `ObjectRepo` 上的合并方法,内容仓储作参数传入。
+//! 默认实现是逐步写法(`stepwise`:依次调两个端口的单表方法);PG 实现合成一条语句(`pg_merged`),写语句被库拒绝时退回逐步写法。
+//! 原子单元仍是一个 trait 方法,事务对象不进签名(transactions skill)。
+//!
+//! 推字节夹在开账和销账之间,不在任何事务里:推失败会留下停在 Created 的孤儿行,这是 Go 版已记录的行为,
+//! 有意接受(见 content_service.rs 注释)。
 //!
 //! 命名里的 `Repo`(repository)、`Pg`(PostgreSQL)保留缩写:落在指南「Avoid abbreviations」的例外
 //! (Abbreviations that are unlikely to be confusing to people outside of your project),
@@ -29,10 +32,14 @@ mod in_memory_content_repo;
 mod in_memory_object_repo;
 mod object_repo;
 mod pg_content_repo;
+mod pg_merged;
 mod pg_object_repo;
+mod pg_rows;
 mod pg_support;
 mod pg_tables;
 mod scoped_metadata;
+mod stepwise;
+mod upload;
 
 pub use content_repo::{ContentRepo, NewContent};
 pub use in_memory_content_repo::InMemoryContentRepo;
@@ -42,3 +49,4 @@ pub use pg_content_repo::PgContentRepo;
 pub use pg_object_repo::PgObjectRepo;
 #[cfg(feature = "pg-conformance")]
 pub use pg_support::scoped_tx;
+pub use upload::{NewContentMetadata, NewUpload, UploadRows, UploadSettlement};

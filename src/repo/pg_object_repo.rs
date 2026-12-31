@@ -1,12 +1,12 @@
 //! 对象仓储的 Postgres 实现 —— sea-query 构建 + sqlx 执行(app 注入的 pool,search_path=content)。
 //! 每个方法一个事务、先设作用域上下文再查,见 [`pg_support`](super::pg_support)。
 //! 镜像 idm 的 sea-query 习语:RETURNING 取建后实体、`ON CONFLICT DO UPDATE` upsert 元数据、
-//! `IN (...)` 批量、`AND deleted_at IS NULL` 软删过滤。
+//! `= ANY($1)` 批量、`AND deleted_at IS NULL` 软删过滤。
 //! 时间戳一律显式写调用方传入的值(同 [`PgContentRepo`](super::PgContentRepo)),不靠 DB 默认值 / 触发器。
 //! 撞存活唯一索引 (storage_backend_name, object_key) → `Conflict`。
 
 use async_trait::async_trait;
-use sea_query::{Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query};
+use sea_query::{Expr, ExprTrait, Order, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
 use serde_json::Value;
 use sqlx::postgres::{PgQueryResult, PgRow};
@@ -14,47 +14,17 @@ use sqlx::{AssertSqlSafe, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::content_repo::ContentRepo;
 use super::object_repo::{NewObject, ObjectLocation, ObjectRepo};
-use super::pg_support;
+use super::pg_rows::ObjectRecord;
 use super::pg_tables::{ContentTable, ObjectMetadataTable, ObjectTable};
+use super::upload::{NewUpload, UploadRows, UploadSettlement};
+use super::{pg_merged, pg_rows, pg_support, stepwise};
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
 use crate::object_status::ObjectStatus;
+use crate::opened_content::OpenedContent;
 use crate::types::{Object, ObjectMetadata};
-
-/// object 表查询行(status 取 String,转实体时解析成枚举;tenant_id / deleted_at / 审计列不查)。
-#[derive(sqlx::FromRow)]
-struct ObjectRecord {
-    id: Uuid,
-    content_id: Uuid,
-    storage_backend_name: String,
-    storage_class: Option<String>,
-    object_key: String,
-    file_name: Option<String>,
-    version: i32,
-    object_type: Option<String>,
-    status: String,
-    created_at: OffsetDateTime,
-    updated_at: OffsetDateTime,
-}
-
-impl ObjectRecord {
-    fn into_entity(self) -> Result<Object, ContentError> {
-        Ok(Object {
-            id: self.id,
-            content_id: self.content_id,
-            storage_backend_name: self.storage_backend_name,
-            storage_class: self.storage_class,
-            object_key: self.object_key,
-            file_name: self.file_name,
-            version: self.version,
-            object_type: self.object_type,
-            status: self.status.parse()?,
-            created_at: self.created_at,
-            updated_at: self.updated_at,
-        })
-    }
-}
 
 /// object_metadata 表查询行(字段与 `object_metadata_columns` 一一对应;tenant_id 不查)。
 #[derive(sqlx::FromRow)]
@@ -95,23 +65,6 @@ fn object_metadata_columns() -> [ObjectMetadataTable; 7] {
     ]
 }
 
-/// object 表的 SELECT/RETURNING 公共列。
-fn object_columns() -> [ObjectTable; 11] {
-    [
-        ObjectTable::Id,
-        ObjectTable::ContentId,
-        ObjectTable::StorageBackendName,
-        ObjectTable::StorageClass,
-        ObjectTable::ObjectKey,
-        ObjectTable::FileName,
-        ObjectTable::Version,
-        ObjectTable::ObjectType,
-        ObjectTable::Status,
-        ObjectTable::CreatedAt,
-        ObjectTable::UpdatedAt,
-    ]
-}
-
 /// [`ObjectRepo`] 的 Postgres 实现。`Clone` 只复制连接池句柄。连接账号的要求同 [`PgContentRepo`](super::PgContentRepo)。
 #[derive(Clone, Debug)]
 pub struct PgObjectRepo {
@@ -136,7 +89,7 @@ impl ObjectRepo for PgObjectRepo {
         by: Option<&str>,
     ) -> Result<Object, ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
-        // 先验父 content 在本作用域存活(同 set_metadata):object.content_id 的 FK 检查不受 RLS 约束,
+        // 先验父 content 在本作用域存活:object.content_id 的 FK 检查不受 RLS 约束,
         // 不验就能把对象挂到别的租户 / 个人作用域的 content 下;不存在的父行也该是 NotFound 而不是 FK 报 500。
         //
         // **`FOR SHARE` 锁住父行到本事务结束**,堵「检查通过 → 并发软删提交 → 插入」的竞态。
@@ -158,42 +111,7 @@ impl ObjectRepo for PgObjectRepo {
             .await
             .map_err(pg_support::internal)?;
         parent.ok_or(ContentError::NotFound)?;
-        let id = Uuid::now_v7();
-        let (sql, values) = Query::insert()
-            .into_table(ObjectTable::Table)
-            .columns([
-                ObjectTable::Id,
-                ObjectTable::TenantId,
-                ObjectTable::ContentId,
-                ObjectTable::StorageBackendName,
-                ObjectTable::StorageClass,
-                ObjectTable::ObjectKey,
-                ObjectTable::FileName,
-                ObjectTable::Version,
-                ObjectTable::ObjectType,
-                ObjectTable::Status,
-                ObjectTable::CreatedBy,
-                ObjectTable::CreatedAt,
-                ObjectTable::UpdatedBy,
-                ObjectTable::UpdatedAt,
-            ])
-            .values_panic([
-                id.into(),
-                scope.tenant_id().into(),
-                object.content_id.into(),
-                object.storage_backend_name.into(),
-                object.storage_class.into(),
-                object.object_key.into(),
-                object.file_name.into(),
-                1i32.into(),
-                object.object_type.into(),
-                ObjectStatus::Created.as_str().to_owned().into(),
-                by.map(str::to_owned).into(),
-                object.created_at.into(),
-                by.map(str::to_owned).into(),
-                object.created_at.into(),
-            ])
-            .returning(Query::returning().columns(object_columns()))
+        let (sql, values) = pg_rows::insert_object(Uuid::now_v7(), scope, object, by)
             .build_sqlx(PostgresQueryBuilder);
         let row: ObjectRecord = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_one(&mut *tx)
@@ -209,7 +127,7 @@ impl ObjectRepo for PgObjectRepo {
     async fn get(&self, scope: ContentScope, id: Uuid) -> Result<Object, ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
         let (sql, values) = Query::select()
-            .columns(object_columns())
+            .columns(pg_rows::object_columns())
             .from(ObjectTable::Table)
             .and_where(Expr::col(ObjectTable::Id).eq(id))
             .and_where(pg_support::scope_condition(ObjectTable::TenantId, scope))
@@ -219,7 +137,7 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         row.ok_or(ContentError::NotFound)?.into_entity()
     }
 
@@ -231,7 +149,7 @@ impl ObjectRepo for PgObjectRepo {
     ) -> Result<Vec<Object>, ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
         let (sql, values) = Query::select()
-            .columns(object_columns())
+            .columns(pg_rows::object_columns())
             .from(ObjectTable::Table)
             .and_where(pg_support::scope_condition(ObjectTable::TenantId, scope))
             .and_where(Expr::col(ObjectTable::ContentId).eq(content_id))
@@ -242,7 +160,7 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_all(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         rows.into_iter().map(ObjectRecord::into_entity).collect()
     }
 
@@ -254,7 +172,7 @@ impl ObjectRepo for PgObjectRepo {
     ) -> Result<Object, ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
         let (sql, values) = Query::select()
-            .columns(object_columns())
+            .columns(pg_rows::object_columns())
             .from(ObjectTable::Table)
             .and_where(Expr::col(ObjectTable::ObjectKey).eq(location.object_key.as_str()))
             .and_where(
@@ -268,7 +186,7 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         row.ok_or(ContentError::NotFound)?.into_entity()
     }
 
@@ -282,14 +200,7 @@ impl ObjectRepo for PgObjectRepo {
         by: Option<&str>,
     ) -> Result<(), ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
-        let (sql, values) = Query::update()
-            .table(ObjectTable::Table)
-            .value(ObjectTable::Status, status.as_str().to_owned())
-            .value(ObjectTable::UpdatedBy, by.map(str::to_owned))
-            .value(ObjectTable::UpdatedAt, at)
-            .and_where(Expr::col(ObjectTable::Id).eq(id))
-            .and_where(pg_support::scope_condition(ObjectTable::TenantId, scope))
-            .and_where(Expr::col(ObjectTable::DeletedAt).is_null())
+        let (sql, values) = pg_rows::update_object_status(scope, id, status, at, by)
             .build_sqlx(PostgresQueryBuilder);
         let result: PgQueryResult = sqlx::query_with(AssertSqlSafe(sql), values)
             .execute(&mut *tx)
@@ -338,59 +249,23 @@ impl ObjectRepo for PgObjectRepo {
         metadata: ObjectMetadata,
     ) -> Result<(), ContentError> {
         let mut tx = pg_support::scoped_tx(&self.pool, scope).await?;
-        // 先验父对象在本作用域存活:别的作用域 / 不存在 → NotFound。
-        let (sql, values) = Query::select()
-            .expr(Expr::val(1))
+        // 一条语句,规则同 content_metadata:父对象在本作用域存活才写得进去,否则 0 行 → NotFound。
+        let parent = Query::select()
             .from(ObjectTable::Table)
             .and_where(Expr::col(ObjectTable::Id).eq(metadata.object_id))
             .and_where(pg_support::scope_condition(ObjectTable::TenantId, scope))
             .and_where(Expr::col(ObjectTable::DeletedAt).is_null())
+            .to_owned();
+        let (sql, values) = pg_rows::upsert_object_metadata(scope, metadata, parent)
             .build_sqlx(PostgresQueryBuilder);
-        let parent: Option<PgRow> = sqlx::query_with(AssertSqlSafe(sql), values)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(pg_support::internal)?;
-        parent.ok_or(ContentError::NotFound)?;
-        let (sql, values) = Query::insert()
-            .into_table(ObjectMetadataTable::Table)
-            .columns([
-                ObjectMetadataTable::ObjectId,
-                ObjectMetadataTable::TenantId,
-                ObjectMetadataTable::SizeBytes,
-                ObjectMetadataTable::MimeType,
-                ObjectMetadataTable::Etag,
-                ObjectMetadataTable::Metadata,
-                ObjectMetadataTable::CreatedAt,
-                ObjectMetadataTable::UpdatedAt,
-            ])
-            .values_panic([
-                metadata.object_id.into(),
-                scope.tenant_id().into(),
-                metadata.size_bytes.into(),
-                metadata.mime_type.into(),
-                metadata.etag.into(),
-                metadata.metadata.into(),
-                metadata.created_at.into(),
-                metadata.updated_at.into(),
-            ])
-            // 冲突时只更新 updated_at,created_at 保留已有行的(同 content_metadata)。
-            .on_conflict(
-                OnConflict::column(ObjectMetadataTable::ObjectId)
-                    .update_columns([
-                        ObjectMetadataTable::SizeBytes,
-                        ObjectMetadataTable::MimeType,
-                        ObjectMetadataTable::Etag,
-                        ObjectMetadataTable::Metadata,
-                        ObjectMetadataTable::UpdatedAt,
-                    ])
-                    .to_owned(),
-            )
-            .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_with(AssertSqlSafe(sql), values)
+        let result: PgQueryResult = sqlx::query_with(AssertSqlSafe(sql), values)
             .execute(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
         tx.commit().await.map_err(pg_support::internal)?;
+        if result.rows_affected() == 0 {
+            return Err(ContentError::NotFound);
+        }
         Ok(())
     }
 
@@ -414,7 +289,55 @@ impl ObjectRepo for PgObjectRepo {
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?;
-        tx.commit().await.map_err(pg_support::internal)?;
+        pg_support::finish_read(tx);
         Ok(row.ok_or(ContentError::NotFound)?.into_entity())
+    }
+
+    #[tracing::instrument(name = "pg.object.open_content", skip_all)]
+    async fn open_content(
+        &self,
+        _contents: &dyn ContentRepo,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        pg_merged::open_content(&self.pool, scope, content_id).await
+    }
+
+    #[tracing::instrument(name = "pg.object.open_content_without_metadata", skip_all)]
+    async fn open_content_without_metadata(
+        &self,
+        _contents: &dyn ContentRepo,
+        scope: ContentScope,
+        content_id: Uuid,
+    ) -> Result<OpenedContent, ContentError> {
+        pg_merged::open_content_without_metadata(&self.pool, scope, content_id).await
+    }
+
+    #[tracing::instrument(name = "pg.object.create_upload", skip_all)]
+    async fn create_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        upload: NewUpload,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        match pg_merged::create_upload(&self.pool, scope, upload.clone(), by).await? {
+            Some(rows) => Ok(rows),
+            None => stepwise::create_upload(contents, self, scope, upload, by).await,
+        }
+    }
+
+    #[tracing::instrument(name = "pg.object.settle_upload", skip_all)]
+    async fn settle_upload(
+        &self,
+        contents: &dyn ContentRepo,
+        scope: ContentScope,
+        settlement: UploadSettlement,
+        by: Option<&str>,
+    ) -> Result<UploadRows, ContentError> {
+        match pg_merged::settle_upload(&self.pool, scope, settlement.clone(), by).await? {
+            Some(rows) => Ok(rows),
+            None => stepwise::settle_upload(contents, self, scope, settlement, by).await,
+        }
     }
 }

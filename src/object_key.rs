@@ -1,19 +1,20 @@
 //! 对象 key 的作用域规则:服务生成的 key 长什么样([`mint`]),调用方显式给的 key 要满足什么([`check`])。
-//! 两者共用同一个前缀([`scope_prefix`]),所以生成的 key 一定通过校验。只给 `content_service` 用。
+//! 两者共用同一个前缀([`scope_prefix`]),所以生成的 key 一定通过校验。
+//! 校验在服务入口做;生成在建行时做(key 里含内容 id,见 [`NewUpload::object_key_for`](crate::NewUpload::object_key_for))。
 
 use uuid::Uuid;
 
 use crate::content_error::ContentError;
 use crate::content_scope::ContentScope;
-use crate::types::Content;
+use crate::repo::NewContent;
 
-/// 服务生成的对象 key(调用方没给 `object_key` 时):
+/// 生成对象 key(调用方没给 `object_key` 时):
 /// 租户内容 `tenants/{tenant_id}/{content_id}/{uuid}`,个人内容 `personal/{owner_id}/{content_id}/{uuid}`。
 /// 前缀让存储后端按租户 / 个人分目录(便于按前缀清理、配额、审计);已有对象的 key 存在库里,不搬家。
-pub(crate) fn mint(scope: ContentScope, content: &Content) -> String {
+pub(crate) fn mint(scope: ContentScope, content: &NewContent, content_id: Uuid) -> String {
     let leaf = Uuid::now_v7();
     let prefix = scope_prefix(scope, content.owner_id);
-    format!("{prefix}{}/{leaf}", content.id)
+    format!("{prefix}{content_id}/{leaf}")
 }
 
 /// 本作用域的对象 key 前缀(带结尾 `/`):租户 `tenants/{tenant_id}/`,个人 `personal/{owner_id}/`。
@@ -49,23 +50,17 @@ mod tests {
     use crate::content_scope::ContentScope;
     use crate::object_key;
     use crate::repo::NewContent;
-    use crate::types::Content;
 
     /// 生成的 key 用内容自己的 owner / id:租户 `tenants/{t}/{content_id}/{uuid}`、个人 `personal/{owner}/…`。
     #[test]
     fn minted_object_key_uses_scope_prefix_and_content_ids() {
-        let owner = Uuid::now_v7();
-        let tenant = Uuid::now_v7();
-        let content = Content::new(
-            Uuid::now_v7(),
-            ContentScope::Tenant(tenant),
-            NewContent::new(owner, OffsetDateTime::UNIX_EPOCH),
-        );
-        let tenant_key = object_key::mint(ContentScope::Tenant(tenant), &content);
-        let tenant_head = format!("tenants/{tenant}/{}/", content.id);
+        let (owner, tenant, content_id) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let content = NewContent::new(owner, OffsetDateTime::UNIX_EPOCH);
+        let tenant_key = object_key::mint(ContentScope::Tenant(tenant), &content, content_id);
+        let tenant_head = format!("tenants/{tenant}/{content_id}/");
         assert!(tenant_key.starts_with(&tenant_head), "{tenant_key}");
-        let personal_key = object_key::mint(ContentScope::Personal, &content);
-        let personal_head = format!("personal/{owner}/{}/", content.id);
+        let personal_key = object_key::mint(ContentScope::Personal, &content, content_id);
+        let personal_head = format!("personal/{owner}/{content_id}/");
         assert!(personal_key.starts_with(&personal_head), "{personal_key}");
     }
 }

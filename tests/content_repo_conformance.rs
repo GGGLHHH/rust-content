@@ -5,6 +5,8 @@
 //! 列表只回当前租户、个人内容与租户内容互不可见、nil 租户被拒、新对象 key 带作用域前缀。
 //! "内存绿不保证 PG 绿"的漂移,全靠这套契约抓。
 //!
+//! 服务层各条流程(上传 / 两步上传 / 读取 / 编辑)的对外结果另放在 `content_repo_conformance/service_flow.rs`,同样两边各跑一遍。
+//!
 //! 时间戳由调用方传入、仓储按传入值落库:`timestamps_follow_input_contract` 用截到微秒(PG timestamptz 精度)的
 //! 固定时刻断言读回的绝对值;其余契约传 `now()`,只断言顺序 / 相对 / 可见性。
 //! 内存入口:默认 `cargo test` 就跑(零 DB)。PG 入口:`just test-pg`(需 DATABASE_URL 连 content role + 跑着的 pg)。
@@ -15,12 +17,16 @@ use std::sync::Arc;
 use bytes::Bytes;
 use content::{
     Content, ContentError, ContentMetadata, ContentRepo, ContentScope, ContentService,
-    ContentStatus, DEFAULT_TENANT_ID, InMemoryObjectStore, NewContent, NewObject, ObjectLocation,
-    ObjectMetadata, ObjectRepo, ObjectStatus, PrepareUploadInput, UploadContentInput,
+    ContentStatus, DEFAULT_TENANT_ID, InMemoryObjectStore, NewContent, NewContentMetadata,
+    NewObject, NewUpload, Object, ObjectLocation, ObjectMetadata, ObjectRepo, ObjectStatus,
+    PrepareUploadInput, UploadContentInput, UploadRows, UploadSettlement,
 };
 use time::OffsetDateTime;
 use time::macros::datetime;
 use uuid::Uuid;
+
+#[path = "content_repo_conformance/service_flow.rs"]
+mod service_flow;
 
 /// 随机租户作用域(非 nil,构造必过)。
 fn tenant() -> ContentScope {
@@ -490,6 +496,7 @@ async fn assert_invisible(
         seeded.object_key.as_str(),
     );
     assert!(is_not_found(contents.get(other, cid).await));
+    assert_open_is_not_found(contents, objects, other, cid).await;
     assert!(contents.get_many(other, &[cid]).await.unwrap().is_empty());
     assert!(contents.list(other, owner).await.unwrap().is_empty());
     assert!(is_not_found(contents.get_metadata(other, cid).await));
@@ -654,6 +661,472 @@ async fn tenant_scope_invisible_to_personal_scope_contract(
     assert_untouched(contents, objects, t, &seeded).await;
 }
 
+/// 两种合并读此刻的结果 = 分三次读(内容、元数据、对象列表)拼起来的;不带元数据的那种,取元数据报 `Internal`。
+async fn assert_opened_like_separate_reads(
+    contents: &impl ContentRepo,
+    objects: &impl ObjectRepo,
+    scope: ContentScope,
+    content_id: Uuid,
+) {
+    let opened = objects
+        .open_content(contents, scope, content_id)
+        .await
+        .unwrap();
+    let content = contents.get(scope, content_id).await.unwrap();
+    assert_eq!(opened.content, content);
+    let metadata = contents.get_metadata(scope, content_id).await.ok();
+    assert_eq!(opened.metadata().unwrap(), metadata.as_ref());
+    assert_eq!(opened.clone().into_metadata().unwrap(), metadata);
+    let listed = objects.list_by_content(scope, content_id).await.unwrap();
+    assert_eq!(opened.objects().unwrap(), listed);
+    assert_eq!(opened.into_objects().unwrap(), listed);
+
+    let bare = objects
+        .open_content_without_metadata(contents, scope, content_id)
+        .await
+        .unwrap();
+    assert_eq!(bare.content, content);
+    assert_eq!(bare.objects().unwrap(), listed);
+    assert!(matches!(bare.metadata(), Err(ContentError::Internal(_))));
+}
+
+/// 两种合并读都看不见这条内容(→ `NotFound`)。
+async fn assert_open_is_not_found(
+    contents: &impl ContentRepo,
+    objects: &impl ObjectRepo,
+    scope: ContentScope,
+    content_id: Uuid,
+) {
+    let opened = objects.open_content(contents, scope, content_id).await;
+    assert!(is_not_found(opened));
+    let bare = objects.open_content_without_metadata(contents, scope, content_id);
+    assert!(is_not_found(bare.await));
+}
+
+/// 合并读:内容生命周期的每一步都和分三次读一模一样 —— 没有元数据、没有对象、多个对象(建序、去掉已软删的)、
+/// 各字段填满;同作用域的别的内容不混进来;软删后 → `NotFound`。
+async fn open_content_contract(contents: &impl ContentRepo, objects: &impl ObjectRepo) {
+    for scope in [tenant(), ContentScope::Personal] {
+        let owner = Uuid::now_v7();
+        assert_open_is_not_found(contents, objects, scope, Uuid::now_v7()).await;
+        // 同一作用域里另有一条齐全的内容:下面每一步都不该看到它的行
+        seed_one(contents, objects, scope, owner).await;
+
+        let mut new = new_content(owner, "opened");
+        new.owner_type = Some("user".into());
+        new.description = Some("描述".into());
+        new.document_type = Some("pdf".into());
+        new.derivation_type = Some("original".into());
+        let id = contents.create(scope, new, None).await.unwrap().id;
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        let opened = objects.open_content(contents, scope, id).await.unwrap();
+        assert_eq!(opened.metadata().unwrap(), None, "没写过元数据不算错");
+        assert!(opened.objects().unwrap().is_empty(), "没有对象不算错");
+
+        let mut metadata = content_metadata(id, i64::MAX);
+        metadata.tags = vec!["带,逗号".into(), "\"quoted\"".into(), String::new()];
+        metadata.file_name = Some("f".into());
+        metadata.mime_type = Some("text/plain".into());
+        metadata.checksum = Some("c".into());
+        metadata.checksum_algorithm = Some("sha256".into());
+        metadata.metadata = serde_json::json!({"a": [1, {"b": null}], "中文": "值"});
+        contents.set_metadata(scope, metadata).await.unwrap();
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+
+        let mut ids = Vec::new();
+        for index in 0..4 {
+            let mut object = new_object(id, &format!("{id}/{index}"));
+            object.storage_class = Some("cold".into());
+            object.file_name = Some(format!("{index}.bin"));
+            object.object_type = Some("part".into());
+            ids.push(objects.create(scope, object, None).await.unwrap().id);
+            assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        }
+        for (object_id, status) in [
+            (ids[0], ObjectStatus::Failed),
+            (ids[1], ObjectStatus::Uploaded),
+            (ids[2], ObjectStatus::Uploaded),
+        ] {
+            objects
+                .set_status(scope, object_id, status, now(), None)
+                .await
+                .unwrap();
+        }
+        contents
+            .set_status(scope, id, ContentStatus::Uploaded, now(), None)
+            .await
+            .unwrap();
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        let opened = objects.open_content(contents, scope, id).await.unwrap();
+        assert_eq!(opened.objects().unwrap().len(), 4);
+        assert_eq!(
+            opened.primary_object().unwrap().id,
+            ids[1],
+            "主对象 = 最早建的已上传对象"
+        );
+
+        objects
+            .soft_delete(scope, ids[1], now(), None)
+            .await
+            .unwrap();
+        assert_opened_like_separate_reads(contents, objects, scope, id).await;
+        let opened = objects.open_content(contents, scope, id).await.unwrap();
+        assert_eq!(opened.primary_object().unwrap().id, ids[2]);
+
+        contents.soft_delete(scope, id, now(), None).await.unwrap();
+        assert_open_is_not_found(contents, objects, scope, id).await;
+    }
+}
+
+/// 开账的输入:`owner` 的一条内容,其余默认。
+fn new_upload(owner: Uuid) -> NewUpload {
+    NewUpload::new(NewContent::new(owner, T1), "memory".to_owned())
+}
+
+/// 上传开账:返回的两行就是库里的两行(都是 created,时间戳 = 传入时刻);没给 key 按作用域生成、给了原样用;
+/// 声明了元数据就一起写下、没声明不写。撞存活 key → `Conflict`,内容行留下、没有对象;nil 租户什么都不写。
+async fn create_upload_contract(contents: &impl ContentRepo, objects: &impl ObjectRepo) {
+    for scope in [tenant(), ContentScope::Personal] {
+        let owner = Uuid::now_v7();
+        // 最少的输入
+        let rows = objects
+            .create_upload(contents, scope, new_upload(owner), None)
+            .await
+            .unwrap();
+        let (content, object) = (rows.content, rows.object);
+        assert_eq!(
+            content,
+            Content::new(content.id, scope, NewContent::new(owner, T1))
+        );
+        let head = match scope.tenant_id() {
+            Some(tenant_id) => format!("tenants/{tenant_id}"),
+            None => format!("personal/{owner}"),
+        };
+        assert_key(&object.object_key, &head, content.id);
+        assert_eq!(
+            object,
+            Object::new(
+                object.id,
+                NewObject::new(content.id, location(&object.object_key), T1)
+            )
+        );
+        assert_eq!(contents.get(scope, content.id).await.unwrap(), content);
+        assert_eq!(objects.get(scope, object.id).await.unwrap(), object);
+        assert!(is_not_found(contents.get_metadata(scope, content.id).await));
+        assert!(is_not_found(objects.get_metadata(scope, object.id).await));
+
+        // 填满
+        let key = format!("{head}/explicit/{}", Uuid::now_v7());
+        let mut full = new_upload(owner);
+        full.content.name = Some("n".into());
+        full.content.owner_type = Some("user".into());
+        full.content.description = Some("d".into());
+        full.content.document_type = Some("pdf".into());
+        full.content.derivation_type = Some("original".into());
+        full.object_key = Some(key.clone());
+        full.file_name = Some("f.pdf".into());
+        let mut declared = NewContentMetadata::new();
+        declared.tags = vec!["a".into(), "b".into()];
+        declared.file_name = Some("声明的名字.pdf".into());
+        declared.mime_type = Some("application/pdf".into());
+        declared.metadata = serde_json::json!({"k": [1, null]});
+        full.metadata = Some(declared.clone());
+        let rows = objects
+            .create_upload(contents, scope, full.clone(), Some("alice"))
+            .await
+            .unwrap();
+        let content = Content::new(rows.content.id, scope, full.content.clone());
+        assert_eq!(rows.content, content);
+        let mut new = NewObject::new(content.id, location(&key), T1);
+        new.file_name = Some("f.pdf".into());
+        assert_eq!(rows.object, Object::new(rows.object.id, new));
+        let mut metadata = ContentMetadata::new(content.id, T1);
+        metadata.tags = declared.tags;
+        metadata.file_name = declared.file_name;
+        metadata.mime_type = declared.mime_type;
+        metadata.metadata = declared.metadata;
+        assert_eq!(
+            contents.get_metadata(scope, content.id).await.unwrap(),
+            metadata
+        );
+
+        // 撞 key:Conflict;内容行留下,没有对象、没有元数据
+        assert!(matches!(
+            objects
+                .create_upload(contents, scope, full.clone(), None)
+                .await,
+            Err(ContentError::Conflict(_))
+        ));
+        let listed = contents.list(scope, owner).await.unwrap();
+        assert_eq!(listed.len(), 3);
+        let orphan = &listed[0];
+        assert_eq!(
+            *orphan,
+            Content::new(orphan.id, scope, full.content.clone())
+        );
+        assert!(
+            objects
+                .list_by_content(scope, orphan.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(is_not_found(contents.get_metadata(scope, orphan.id).await));
+        // 同一个 key 换个后端不算撞
+        full.storage_backend_name = "other".into();
+        let rows = objects.create_upload(contents, scope, full, None).await;
+        assert_eq!(rows.unwrap().object.storage_backend_name, "other");
+    }
+    let owner = Uuid::now_v7();
+    let nil = ContentScope::Tenant(Uuid::nil());
+    assert!(is_invalid(
+        objects
+            .create_upload(contents, nil, new_upload(owner), None)
+            .await
+    ));
+}
+
+/// 一次开账的结果 + 它在库里此刻的全貌。
+async fn open_upload(
+    contents: &impl ContentRepo,
+    objects: &impl ObjectRepo,
+    scope: ContentScope,
+    metadata: Option<NewContentMetadata>,
+) -> UploadRows {
+    let mut upload = new_upload(Uuid::now_v7());
+    upload.metadata = metadata;
+    objects
+        .create_upload(contents, scope, upload, None)
+        .await
+        .unwrap()
+}
+
+/// `rows` 的对象在 `at` 时刻、大小 `size` 的对象元数据。
+fn stored_metadata(rows: &UploadRows, size: i64, at: OffsetDateTime) -> ObjectMetadata {
+    let mut metadata = ObjectMetadata::new(rows.object.id, at);
+    metadata.size_bytes = Some(size);
+    metadata.mime_type = Some("text/plain".into());
+    metadata.etag = Some(format!("etag-{size}"));
+    metadata
+}
+
+/// 上传销账:两行翻成 uploaded(`updated_at` = 销账时刻),返回的就是库里的;对象元数据整份 upsert;内容元数据给了整份就
+/// upsert、没给只补已有那行的大小。重复销账保留首次的 `created_at`。看不见的行 → `NotFound`。
+async fn settle_upload_contract(contents: &impl ContentRepo, objects: &impl ObjectRepo) {
+    for scope in [tenant(), ContentScope::Personal] {
+        // 一步上传的用法:整份写内容元数据;再销一次换成新的一份
+        let rows = open_upload(contents, objects, scope, None).await;
+        let (content_id, object_id) = (rows.content.id, rows.object.id);
+        for (size, at) in [(5, T2), (6, T3)] {
+            let object_metadata = stored_metadata(&rows, size, at);
+            let mut metadata = ContentMetadata::new(content_id, at);
+            metadata.tags = vec![format!("t{size}")];
+            metadata.file_size = Some(size);
+            let mut settlement = UploadSettlement::new(content_id, object_metadata.clone(), at);
+            settlement.content_metadata = Some(metadata.clone());
+            let settled = objects
+                .settle_upload(contents, scope, settlement, Some("bob"))
+                .await
+                .unwrap();
+            let mut expected = rows.clone();
+            expected.content.status = ContentStatus::Uploaded;
+            expected.content.updated_at = at;
+            expected.object.status = ObjectStatus::Uploaded;
+            expected.object.updated_at = at;
+            assert_eq!(settled, expected);
+            assert_eq!(
+                contents.get(scope, content_id).await.unwrap(),
+                expected.content
+            );
+            assert_eq!(
+                objects.get(scope, object_id).await.unwrap(),
+                expected.object
+            );
+            metadata.created_at = T2; // 首次写下的时刻
+            assert_eq!(
+                contents.get_metadata(scope, content_id).await.unwrap(),
+                metadata
+            );
+            let mut expected = object_metadata;
+            expected.created_at = T2;
+            assert_eq!(
+                objects.get_metadata(scope, object_id).await.unwrap(),
+                expected
+            );
+        }
+
+        // 两步上传的用法:只补大小,其余不动
+        let mut declared = NewContentMetadata::new();
+        declared.tags = vec!["a".into()];
+        declared.file_name = Some("f".into());
+        declared.mime_type = Some("text/markdown".into());
+        declared.metadata = serde_json::json!({"k": 1});
+        let rows = open_upload(contents, objects, scope, Some(declared)).await;
+        let mut metadata = contents.get_metadata(scope, rows.content.id).await.unwrap();
+        let settlement = UploadSettlement::new(rows.content.id, stored_metadata(&rows, 7, T2), T2);
+        objects
+            .settle_upload(contents, scope, settlement, None)
+            .await
+            .unwrap();
+        metadata.file_size = Some(7);
+        metadata.updated_at = T2;
+        assert_eq!(
+            contents.get_metadata(scope, rows.content.id).await.unwrap(),
+            metadata
+        );
+        // 没有内容元数据 → 不凭空建一行
+        let rows = open_upload(contents, objects, scope, None).await;
+        let settlement = UploadSettlement::new(rows.content.id, stored_metadata(&rows, 7, T2), T2);
+        objects
+            .settle_upload(contents, scope, settlement, None)
+            .await
+            .unwrap();
+        assert!(is_not_found(
+            contents.get_metadata(scope, rows.content.id).await
+        ));
+    }
+    settle_upload_of_missing_rows_contract(contents, objects).await;
+    settle_upload_checks_metadata_parent_contract(contents, objects).await;
+}
+
+/// 直接调端口时,`content_metadata` 里的内容 id 可能和 `content_id` 对不上:那份元数据按**它自己的** id 验父行 ——
+/// 别的作用域 / 已软删 / 不存在的内容写不进去(不致命,两行照翻),本作用域里另一条存活内容则写在那一条上。
+/// 不验的话,借 FK 不受 RLS 约束,能把本租户的一行元数据挂到别的租户的内容上,对方从此写不了自己的元数据。
+async fn settle_upload_checks_metadata_parent_contract(
+    contents: &impl ContentRepo,
+    objects: &impl ObjectRepo,
+) {
+    let (scope, theirs) = (tenant(), tenant());
+    let mut ids = Vec::new();
+    for owner_scope in [theirs, ContentScope::Personal, scope, scope] {
+        let new = new_content(Uuid::now_v7(), "target");
+        ids.push(contents.create(owner_scope, new, None).await.unwrap().id);
+    }
+    let [foreign, personal, deleted, sibling] = ids[..] else {
+        unreachable!("上面建了四条");
+    };
+    contents
+        .soft_delete(scope, deleted, now(), None)
+        .await
+        .unwrap();
+
+    for (target, written) in [
+        (foreign, false),
+        (personal, false),
+        (deleted, false),
+        (Uuid::now_v7(), false),
+        (sibling, true),
+    ] {
+        let rows = open_upload(contents, objects, scope, None).await;
+        let mut planted = ContentMetadata::new(target, T2);
+        planted.file_name = Some("planted".into());
+        let object_metadata = stored_metadata(&rows, 5, T2);
+        let mut settlement = UploadSettlement::new(rows.content.id, object_metadata, T2);
+        settlement.content_metadata = Some(planted.clone());
+        let settled = objects
+            .settle_upload(contents, scope, settlement, None)
+            .await
+            .unwrap();
+        assert_eq!(settled.content.status, ContentStatus::Uploaded);
+        assert_eq!(settled.object.status, ObjectStatus::Uploaded);
+        let own = contents.get_metadata(scope, rows.content.id).await;
+        assert!(is_not_found(own), "对不上的那份不该落到本条内容上");
+        let landed = contents.get_metadata(scope, target).await;
+        if written {
+            assert_eq!(landed.unwrap(), planted);
+        } else {
+            assert!(is_not_found(landed), "不该在看不见的内容上种下元数据");
+        }
+    }
+    // 对方不受影响:没有多出元数据,自己照样能写
+    for (victim, id) in [(theirs, foreign), (ContentScope::Personal, personal)] {
+        assert!(is_not_found(contents.get_metadata(victim, id).await));
+        contents
+            .set_metadata(victim, content_metadata(id, 1))
+            .await
+            .unwrap();
+    }
+}
+
+/// 销账时行不在了:对象不在 → 什么都不动;内容不在 → 对象已经翻了、它的元数据也写了(先翻对象);
+/// 别的作用域来销 → `NotFound`,原样不动。
+async fn settle_upload_of_missing_rows_contract(
+    contents: &impl ContentRepo,
+    objects: &impl ObjectRepo,
+) {
+    let scope = tenant();
+    let declared = || Some(NewContentMetadata::new());
+    let settlement = |rows: &UploadRows| {
+        UploadSettlement::new(rows.content.id, stored_metadata(rows, 5, T2), T2)
+    };
+
+    let rows = open_upload(contents, objects, scope, declared()).await;
+    let metadata = contents.get_metadata(scope, rows.content.id).await.unwrap();
+    for other in [tenant(), ContentScope::Personal] {
+        let settled = objects
+            .settle_upload(contents, other, settlement(&rows), None)
+            .await;
+        assert!(is_not_found(settled));
+    }
+    let nil = ContentScope::Tenant(Uuid::nil());
+    assert!(is_invalid(
+        objects
+            .settle_upload(contents, nil, settlement(&rows), None)
+            .await
+    ));
+    assert_eq!(
+        objects.get(scope, rows.object.id).await.unwrap(),
+        rows.object
+    );
+    objects
+        .soft_delete(scope, rows.object.id, T1, None)
+        .await
+        .unwrap();
+    let settled = objects
+        .settle_upload(contents, scope, settlement(&rows), None)
+        .await;
+    assert!(is_not_found(settled), "对象不在了");
+    assert_eq!(
+        contents.get(scope, rows.content.id).await.unwrap(),
+        rows.content
+    );
+    assert_eq!(
+        contents.get_metadata(scope, rows.content.id).await.unwrap(),
+        metadata
+    );
+    assert!(is_not_found(
+        objects.get_metadata(scope, rows.object.id).await
+    ));
+
+    let rows = open_upload(contents, objects, scope, declared()).await;
+    let metadata = contents.get_metadata(scope, rows.content.id).await.unwrap();
+    contents
+        .soft_delete(scope, rows.content.id, T1, None)
+        .await
+        .unwrap();
+    let settled = objects
+        .settle_upload(contents, scope, settlement(&rows), None)
+        .await;
+    assert!(is_not_found(settled), "内容不在了");
+    let object = objects.get(scope, rows.object.id).await.unwrap();
+    assert_eq!(
+        (object.status, object.updated_at),
+        (ObjectStatus::Uploaded, T2)
+    );
+    assert_eq!(
+        objects
+            .get_metadata(scope, rows.object.id)
+            .await
+            .unwrap()
+            .size_bytes,
+        Some(5)
+    );
+    assert_eq!(
+        contents.get_metadata(scope, rows.content.id).await.unwrap(),
+        metadata
+    );
+}
+
 fn is_invalid<T>(r: Result<T, ContentError>) -> bool {
     matches!(r, Err(ContentError::InvalidInput(_)))
 }
@@ -672,6 +1145,11 @@ async fn nil_tenant_rejected_contract(contents: &impl ContentRepo, objects: &imp
     assert!(is_invalid(contents.list(nil, owner).await));
     assert!(is_invalid(contents.get_many(nil, &[Uuid::now_v7()]).await));
     assert!(is_invalid(objects.get(nil, Uuid::now_v7()).await));
+    assert!(is_invalid(
+        objects.open_content(contents, nil, Uuid::now_v7()).await
+    ));
+    let bare = objects.open_content_without_metadata(contents, nil, Uuid::now_v7());
+    assert!(is_invalid(bare.await));
     // 合法租户建的内容,拿 nil 作用域也碰不到(报 InvalidInput,而不是"看见")。
     let c = contents
         .create(tenant(), new_content(owner, "ok"), None)
@@ -936,6 +1414,24 @@ mod memory {
     }
 
     #[tokio::test]
+    async fn open_content() {
+        let (c, o) = repos();
+        open_content_contract(&c, &o).await;
+    }
+
+    #[tokio::test]
+    async fn create_upload() {
+        let (c, o) = repos();
+        create_upload_contract(&c, &o).await;
+    }
+
+    #[tokio::test]
+    async fn settle_upload() {
+        let (c, o) = repos();
+        settle_upload_contract(&c, &o).await;
+    }
+
+    #[tokio::test]
     async fn nil_tenant_rejected() {
         let (c, o) = repos();
         nil_tenant_rejected_contract(&c, &o).await;
@@ -965,6 +1461,10 @@ mod memory {
 #[cfg(feature = "pg-conformance")]
 mod pg {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::future::{self, Future};
+    use std::pin::pin;
+    use std::task::Poll;
     use std::time::{Duration, Instant};
 
     use content::{PgContentRepo, PgObjectRepo};
@@ -982,9 +1482,9 @@ mod pg {
     const RT_ROLE: &str = "content_rt";
 
     /// 两个连接池:`owner` = 跑迁移、拥有表的连接账号;`rt` = 每条连接 SET ROLE content_rt。
-    struct Pools {
-        owner: PgPool,
-        rt: PgPool,
+    pub(super) struct Pools {
+        pub(super) owner: PgPool,
+        pub(super) rt: PgPool,
     }
 
     /// 连临时库(连接账号 = owner)并建 content schema(不跑迁移)。
@@ -1046,7 +1546,7 @@ mod pg {
     }
 
     /// #[sqlx::test] 的干净临时库:建 schema + 跑全部迁移 + 开 owner / 运行时两个池。
-    async fn bootstrap(opts: PgPoolOptions, conn: PgConnectOptions) -> Pools {
+    pub(super) async fn bootstrap(opts: PgPoolOptions, conn: PgConnectOptions) -> Pools {
         let owner = owner_pool(opts, conn.clone()).await;
         CONTENT_MIGRATOR.run(&owner).await.expect("跑 content 迁移");
         let rt = runtime_pool(&owner, conn).await;
@@ -1061,7 +1561,7 @@ mod pg {
     }
 
     /// 在 `tx` 里设事务级租户上下文(直接 SQL 用例用)。
-    async fn set_tenant(tx: &mut PgConnection, tenant: Uuid) {
+    pub(super) async fn set_tenant(tx: &mut PgConnection, tenant: Uuid) {
         sqlx::query("select set_config('app.tenant_id', $1, true)")
             .bind(tenant.to_string())
             .execute(tx)
@@ -1134,6 +1634,140 @@ mod pg {
         let p = bootstrap(opts, conn).await;
         let (c, o) = repos(&p);
         tenant_scope_invisible_to_personal_scope_contract(&c, &o).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn open_content(opts: PgPoolOptions, conn: PgConnectOptions) {
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        open_content_contract(&c, &o).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn create_upload(opts: PgPoolOptions, conn: PgConnectOptions) {
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        create_upload_contract(&c, &o).await;
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn settle_upload(opts: PgPoolOptions, conn: PgConnectOptions) {
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        settle_upload_contract(&c, &o).await;
+    }
+
+    /// 开账、销账平时真的走合并语句:各行由**同一个事务**写下(`xmin` 相同)。合并语句要是写坏了,会悄悄退回逐步写法,
+    /// 别的契约照样绿 —— 靠这里发现。
+    #[sqlx::test(migrations = false)]
+    async fn uploads_write_all_rows_in_one_transaction(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        /// 写下这四张表里 `rows` 各行的事务号(去重)。
+        async fn writers(p: &Pools, tenant: Uuid, rows: &UploadRows) -> Vec<String> {
+            let mut tx = p.rt.begin().await.unwrap();
+            set_tenant(&mut tx, tenant).await;
+            sqlx::query_scalar(
+                "select distinct xmin::text from (
+                     select xmin from content where id = $1
+                     union all select xmin from content_metadata where content_id = $1
+                     union all select xmin from object where id = $2
+                     union all select xmin from object_metadata where object_id = $2
+                 ) written",
+            )
+            .bind(rows.content.id)
+            .bind(rows.object.id)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap()
+        }
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        let scope = tenant();
+        let tenant_id = scope.tenant_id().unwrap();
+        for full_metadata in [true, false] {
+            let declared = Some(NewContentMetadata::new());
+            let rows = open_upload(&c, &o, scope, declared).await;
+            assert_eq!(writers(&p, tenant_id, &rows).await.len(), 1, "开账");
+            let object_metadata = stored_metadata(&rows, 5, T2);
+            let mut settlement = UploadSettlement::new(rows.content.id, object_metadata, T2);
+            if full_metadata {
+                settlement.content_metadata = Some(ContentMetadata::new(rows.content.id, T2));
+            }
+            o.settle_upload(&c, scope, settlement, None).await.unwrap();
+            assert_eq!(writers(&p, tenant_id, &rows).await.len(), 1, "销账");
+        }
+    }
+
+    /// 合并读里三张表**各自**按作用域过滤:挂在 A 的内容下、但 `tenant_id` 写成 B 的元数据 / 对象行(FK 检查不受 RLS 约束,
+    /// 直接写 SQL 造得出来),A 打开时当作没有,B 也打不开这条内容 —— 和分三次读一样。
+    #[sqlx::test(migrations = false)]
+    async fn open_content_filters_every_table_by_scope(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        let (a, b) = (tenant(), tenant());
+        let id = c
+            .create(a, new_content(Uuid::now_v7(), "a"), None)
+            .await
+            .unwrap()
+            .id;
+        let tenant_b = b.tenant_id().unwrap();
+        let mut tx = p.rt.begin().await.unwrap();
+        set_tenant(&mut tx, tenant_b).await;
+        for sql in [
+            "insert into content_metadata (content_id, tenant_id, file_name) values ($1, $2, 'b')",
+            "insert into object (id, content_id, tenant_id, storage_backend_name, object_key, status)
+             values (gen_random_uuid(), $1, $2, 'memory', 'b', 'uploaded')",
+        ] {
+            sqlx::query(sql)
+                .bind(id)
+                .bind(tenant_b)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        // 有 RLS、没有 RLS(只剩 SQL 里的条件)各看一遍
+        for _ in 0..2 {
+            assert_opened_like_separate_reads(&c, &o, a, id).await;
+            let opened = o.open_content(&c, a, id).await.unwrap();
+            assert_eq!(opened.metadata().unwrap(), None);
+            assert!(opened.objects().unwrap().is_empty());
+            for other in [b, ContentScope::Personal] {
+                assert_open_is_not_found(&c, &o, other, id).await;
+            }
+            disable_rls(&p).await;
+        }
+    }
+
+    /// 关掉本测试库五张表的 RLS(只有表的 owner 能关)。
+    async fn disable_rls(p: &Pools) {
+        for table in TABLES {
+            let sql = format!("alter table {table} disable row level security");
+            p.owner.execute(AssertSqlSafe(sql)).await.unwrap();
+        }
+    }
+
+    /// SQL 里的作用域条件和 RLS 是**两道**防线,各自都要挡得住。关掉 RLS、只剩 SQL 里写的条件,隔离相关的契约照样全过 ——
+    /// 否则哪条语句漏写了条件平时看不出来(RLS 替它兜着),换成 BYPASSRLS 的后台账号才露馅。
+    #[sqlx::test(migrations = false)]
+    async fn scope_conditions_hold_without_rls(opts: PgPoolOptions, conn: PgConnectOptions) {
+        let p = bootstrap(opts, conn).await;
+        disable_rls(&p).await;
+        let (c, o) = repos(&p);
+        get_other_tenant_content_is_not_found_contract(&c, &o).await;
+        list_only_current_tenant_contract(&c, &o).await;
+        personal_scope_invisible_to_tenant_scope_contract(&c, &o).await;
+        tenant_scope_invisible_to_personal_scope_contract(&c, &o).await;
+        object_create_requires_parent_in_scope_contract(&c, &o).await;
+        open_content_contract(&c, &o).await;
+        create_upload_contract(&c, &o).await;
+        settle_upload_contract(&c, &o).await;
     }
 
     #[sqlx::test(migrations = false)]
@@ -1434,6 +2068,175 @@ mod pg {
         assert!(is_not_found(ca_repo.get(ContentScope::Personal, cb).await));
     }
 
+    /// 断言池里那条(唯一的)连接是干净的:三个事务级变量都没残留、不停在事务里、不设作用域就一行也看不到。
+    async fn assert_clean(pool: &PgPool, owner: &PgPool, after: &str) {
+        let mut connection = pool.acquire().await.unwrap();
+        let (pid, tenant, personal, explicit, visible): (i32, String, String, String, i64) =
+            sqlx::query_as(
+                "select pg_backend_pid(),
+                        coalesce(current_setting('app.tenant_id', true), ''),
+                        coalesce(current_setting('app.personal_scope', true), ''),
+                        coalesce(current_setting('app.explicit_updated_at', true), ''),
+                        (select count(*) from content)",
+            )
+            .fetch_one(&mut *connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            (tenant.as_str(), personal.as_str(), explicit.as_str()),
+            ("", "", ""),
+            "{after}: 连接上残留了事务级变量"
+        );
+        assert_eq!(visible, 0, "{after}: 不设作用域不该看得到行");
+        // 从另一条连接看它:刚跑完的那条语句已经结束,且没有开着的事务
+        let state: String = sqlx::query_scalar("select state from pg_stat_activity where pid = $1")
+            .bind(pid)
+            .fetch_one(owner)
+            .await
+            .unwrap();
+        assert_eq!(state, "idle", "{after}: 连接不该停在事务里");
+    }
+
+    /// 每个仓储方法跑完(成功、查不到、被库拒绝),连接还回池里都是干净的。
+    ///
+    /// 读方法不等 COMMIT,读完直接丢弃事务(`pg_support::finish_read`):ROLLBACK 排在这条连接的发送缓冲里,随归还时
+    /// 那次 ping 一起发出,收到应答连接才回池 —— 所以下一个借到它的人看到的一定是干净的会话。
+    /// 池里只有一条连接,借到的必是刚用过的那条。
+    #[sqlx::test(migrations = false)]
+    async fn connection_returns_clean_after_every_method(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        let p = bootstrap(opts, conn.clone()).await;
+        let pool = residual_pool(conn, String::new()).await;
+        let c = PgContentRepo::new(pool.clone());
+        let o = PgObjectRepo::new(pool.clone());
+        macro_rules! clean_after {
+            ($($call:expr),+ $(,)?) => {
+                $(
+                    let _ = $call.await;
+                    assert_clean(&pool, &p.owner, stringify!($call)).await;
+                )+
+            };
+        }
+        for scope in [tenant(), ContentScope::Personal] {
+            let owner = Uuid::now_v7();
+            let Seeded {
+                content_id,
+                object_id,
+                object_key,
+            } = seed_one(&c, &o, scope, owner).await;
+            let missing = Uuid::now_v7();
+            let fields = Content::new(content_id, scope, new_content(owner, "renamed"));
+            clean_after!(
+                c.get(scope, content_id),
+                c.get(scope, missing),
+                c.get_many(scope, &[content_id, missing]),
+                c.list(scope, owner),
+                c.list(scope, missing),
+                c.get_metadata(scope, content_id),
+                c.get_metadata(scope, missing),
+                c.get_metadata_many(scope, &[content_id, missing]),
+                o.get(scope, object_id),
+                o.get(scope, missing),
+                o.list_by_content(scope, content_id),
+                o.get_by_location(scope, &location(&object_key)),
+                o.get_by_location(scope, &location("nowhere")),
+                o.get_metadata(scope, object_id),
+                o.get_metadata(scope, missing),
+                o.open_content(&c, scope, content_id),
+                o.open_content(&c, scope, missing),
+                o.open_content_without_metadata(&c, scope, content_id),
+                o.open_content_without_metadata(&c, scope, missing),
+            );
+            clean_after!(
+                c.create(scope, new_content(owner, "another"), None),
+                c.create(scope, new_content(owner, "rejected\0"), None),
+                c.update(scope, &fields, now(), None),
+                c.set_status(scope, content_id, ContentStatus::Uploaded, now(), None),
+                c.set_metadata(scope, content_metadata(content_id, 1)),
+                c.set_metadata(scope, content_metadata(missing, 1)),
+                o.create(scope, new_object(content_id, "clean/new"), None),
+                o.create(scope, new_object(content_id, &object_key), None),
+                o.create(scope, new_object(missing, "clean/orphan"), None),
+                o.set_status(scope, object_id, ObjectStatus::Uploaded, now(), None),
+                o.set_metadata(scope, object_metadata(object_id, 1)),
+                o.set_metadata(scope, object_metadata(missing, 1)),
+            );
+            // 合并写:成功、撞 key(退回逐步写)、元数据被拒(退回逐步写)、对象不在。池里只有一条连接,
+            // 退回时要先放掉手里这条,否则这里会等到超时。
+            let uploaded = open_upload(&c, &o, scope, None).await;
+            let mut duplicate = new_upload(owner);
+            duplicate.object_key = Some(object_key.clone());
+            let mut rejected = stored_metadata(&uploaded, 1, T2);
+            rejected.etag = Some("e\0".to_owned());
+            let gone = ObjectMetadata::new(missing, T2);
+            let settle = |metadata| UploadSettlement::new(uploaded.content.id, metadata, T2);
+            clean_after!(
+                o.create_upload(&c, scope, new_upload(owner), None),
+                o.create_upload(&c, scope, duplicate, None),
+                o.settle_upload(&c, scope, settle(rejected), None),
+                o.settle_upload(&c, scope, settle(stored_metadata(&uploaded, 1, T2)), None),
+                o.settle_upload(&c, scope, settle(gone), None),
+                o.soft_delete(scope, object_id, now(), None),
+                c.soft_delete(scope, content_id, now(), None),
+                c.soft_delete(scope, content_id, now(), None),
+            );
+        }
+    }
+
+    /// 只让 `future` 推进 `polls` 次就丢掉它(模拟请求在某个等待点被取消)。
+    async fn cancel_after<T>(future: impl Future<Output = T>, polls: usize) {
+        let mut future = pin!(future);
+        let mut left = polls;
+        future::poll_fn(|context| {
+            if left == 0 {
+                return Poll::Ready(());
+            }
+            left -= 1;
+            future.as_mut().poll(context).map(drop)
+        })
+        .await;
+    }
+
+    /// 读到一半被取消(客户端断开、请求超时)同样不残留:挨个等待点掐断,每次都看连接干不干净。
+    #[sqlx::test(migrations = false)]
+    async fn cancelled_read_leaves_connection_clean(opts: PgPoolOptions, conn: PgConnectOptions) {
+        let p = bootstrap(opts, conn.clone()).await;
+        let pool = residual_pool(conn, String::new()).await;
+        let c = PgContentRepo::new(pool.clone());
+        let o = PgObjectRepo::new(pool.clone());
+        for scope in [tenant(), ContentScope::Personal] {
+            let owner = Uuid::now_v7();
+            let seeded = seed_one(&c, &o, scope, owner).await;
+            for polls in 0..8 {
+                cancel_after(c.get(scope, seeded.content_id), polls).await;
+                assert_clean(&pool, &p.owner, &format!("get 推进 {polls} 次后取消")).await;
+                cancel_after(o.open_content(&c, scope, seeded.content_id), polls).await;
+                assert_clean(&pool, &p.owner, &format!("合并读推进 {polls} 次后取消")).await;
+            }
+        }
+    }
+
+    /// 等到本测试库里出现一个卡在行锁上的会话(`wait_event_type = 'Lock'`);`finished` 先成立或等了 5 秒 → `false`。
+    async fn waits_on_lock(owner: &PgPool, finished: impl Fn() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !finished() {
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname = current_database() and wait_event_type = 'Lock'",
+            )
+            .fetch_one(owner)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return true;
+            }
+            tokio_time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
     /// 建对象的父行检查与并发软删的竞态:软删事务已改 deleted_at、未提交时并发 `objects.create`,
     /// 父行检查的 `FOR SHARE` 必须**等**软删提交,然后重查到 deleted_at 非空 → NotFound,库里不留挂在已删内容下的对象。
     /// (修复前检查不加锁,插入时的 FK 检查只拿 FOR KEY SHARE,不和软删的 FOR NO KEY UPDATE 冲突 → 不等、直接建成。)
@@ -1468,24 +2271,7 @@ mod pg {
         let pid = parent.id;
         let create = tokio::spawn(async move { objs.create(a, new_object(pid, &key), None).await });
 
-        // 等 create 卡在行锁上(本测试库里出现一个 wait_event_type = 'Lock' 的会话)
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut waited = false;
-        while Instant::now() < deadline && !create.is_finished() {
-            let n: i64 = sqlx::query_scalar(
-                "select count(*) from pg_stat_activity
-                  where datname = current_database() and wait_event_type = 'Lock'",
-            )
-            .fetch_one(&p.owner)
-            .await
-            .unwrap();
-            if n > 0 {
-                waited = true;
-                break;
-            }
-            tokio_time::sleep(Duration::from_millis(20)).await;
-        }
-        if !waited {
+        if !waits_on_lock(&p.owner, || create.is_finished()).await {
             del.rollback().await.unwrap();
             panic!(
                 "objects.create 应等并发软删提交(父行检查要加 FOR SHARE),实际没等: {:?}",
@@ -1507,6 +2293,44 @@ mod pg {
             0
         );
         tx.rollback().await.unwrap();
+    }
+
+    /// 销账与并发软删内容的竞态:软删已改、未提交时来销账 → 等它提交,然后按「内容不在了」处理(`NotFound`,
+    /// 对象已翻),和先删后销一样;不会把已删的内容翻成 uploaded,也不死锁。
+    #[sqlx::test(migrations = false)]
+    async fn settle_upload_waits_for_concurrent_soft_delete(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        let p = bootstrap(opts, conn).await;
+        let (c, o) = repos(&p);
+        let scope = tenant();
+        let rows = open_upload(&c, &o, scope, None).await;
+
+        let mut delete = p.rt.begin().await.unwrap();
+        set_tenant(&mut delete, scope.tenant_id().unwrap()).await;
+        sqlx::query("update content set deleted_at = now() where id = $1")
+            .bind(rows.content.id)
+            .execute(&mut *delete)
+            .await
+            .unwrap();
+        let settlement = UploadSettlement::new(rows.content.id, stored_metadata(&rows, 5, T2), T2);
+        let (contents, objects) = (c.clone(), o.clone());
+        let settle = tokio::spawn(async move {
+            objects
+                .settle_upload(&contents, scope, settlement, None)
+                .await
+        });
+        assert!(
+            waits_on_lock(&p.owner, || settle.is_finished()).await,
+            "销账应等并发软删提交"
+        );
+        delete.commit().await.unwrap();
+
+        assert!(is_not_found(settle.await.unwrap()));
+        assert!(is_not_found(c.get(scope, rows.content.id).await));
+        let object = o.get(scope, rows.object.id).await.unwrap();
+        assert_eq!(object.status, ObjectStatus::Uploaded);
     }
 
     /// 直接 SQL:运行时账号不设 app.tenant_id / app.personal_scope → 每张表 0 行、写不进;
@@ -1659,6 +2483,40 @@ mod pg {
             0,
             "事务结束后个人作用域不残留"
         );
+    }
+
+    /// 迁移 0005 只删那四个有等价替代的索引;回滚后全部索引的定义和删之前一字不差。
+    #[sqlx::test(migrations = false)]
+    async fn redundant_indexes_are_dropped_and_restored(
+        opts: PgPoolOptions,
+        conn: PgConnectOptions,
+    ) {
+        /// content schema 里全部索引的 (名字, 定义)。
+        async fn indexes(owner: &PgPool) -> BTreeMap<String, String> {
+            let rows: Vec<(String, String)> = sqlx::query_as(
+                "select indexname::text, indexdef from pg_indexes where schemaname = 'content'",
+            )
+            .fetch_all(owner)
+            .await
+            .unwrap();
+            rows.into_iter().collect()
+        }
+        let owner = owner_pool(opts, conn).await;
+        CONTENT_MIGRATOR.run_to(4, &owner).await.expect("跑到 0004");
+        let before = indexes(&owner).await;
+        CONTENT_MIGRATOR.run(&owner).await.expect("跑 0005");
+        let mut expected = before.clone();
+        for dropped in [
+            "content_alive_id_idx",
+            "object_content_alive_idx",
+            "content_metadata_tenant_idx",
+            "object_metadata_tenant_idx",
+        ] {
+            assert!(expected.remove(dropped).is_some(), "{dropped} 本来应在");
+        }
+        assert_eq!(indexes(&owner).await, expected);
+        CONTENT_MIGRATOR.undo(&owner, 4).await.expect("回滚 0005");
+        assert_eq!(indexes(&owner).await, before);
     }
 
     /// 迁移:旧库里所有 tenant_id(nil 或旧 API 收下的任意客户端值)全部归入默认租户(子表从 content 回填);
